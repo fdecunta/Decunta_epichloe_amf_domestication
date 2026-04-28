@@ -4,7 +4,9 @@ Decunta, F.A, Giachetti, V.I, Pérez L.I, Gundel P.
 
 ## Overview
 
-This repository contains all the data and code used in the meta-analysis. The code is in Rmarkdown notebooks and can be exported to html. A __Makefile__ is provided for reproducibility.
+This repository contains all the data and code used in the meta-analysis. The code is in Rmarkdown notebooks and can be exported to html. 
+
+A __Makefile__ is provided for reproducibility.
 
 ## Directory Structure
 
