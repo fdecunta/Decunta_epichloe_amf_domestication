@@ -1,10 +1,10 @@
-# Decunta Epichloe AMF Domestication
+# Plant domestication shifts within-host symbiont interactions from facilitation to competition: evidence from Epichloë endophytes and arbuscular mycorrhizal fungi
 
-Analysis and documentation of arbuscular mycorrhizal fungi (AMF) domestication in relation to *Epichloe* fungal endophytes.
+Decunta, F.A, Giachetti, V.I, Pérez L.I, Gundel P.
 
 ## Overview
 
-This repository contains research notebooks, data analysis scripts, and generated outputs examining the interaction and domestication patterns of AMF and *Epichloe* associations. The project uses R-based analysis with RMarkdown notebooks to document the scientific workflow and generate reproducible reports.
+This repository contains all the data and code with the meta-analysis. Rmarkdown notebooks contains code for the statistical analysis and the creation of the plots.
 
 ## Directory Structure
 
@@ -29,18 +29,10 @@ The analysis is organized into the following sequential notebooks:
 - **00_data_overview.Rmd** - Initial data exploration and summary statistics
 - **01_AMF.Rmd** - Arbuscular mycorrhizal fungi analysis
 - **02_AMF_wild_vs_dom.Rmd** - Comparative analysis between wild and domesticated AMF
-- **03_Figure_1.Rmd** - Generation of manuscript Figure 1
-- **04_Figure_2.Rmd** - Generation of manuscript Figure 2
+- **03_Figure_1.Rmd** - Generation Figure 1
+- **04_Figure_2.Rmd** - Generation Figure 2
 
-## Getting Started
-
-### Requirements
-
-- R and Rscript
-- RMarkdown package
-- Additional R dependencies (see individual notebook requirements)
-
-### Running the Analysis
+## Running the Analysis
 
 Build all notebooks and generate HTML reports:
 
@@ -54,22 +46,8 @@ Clean all generated outputs:
 make clean
 ```
 
-Run individual notebooks:
-
-```bash
-make notebooks/00_data_overview.html
-```
-
 ## Output Files
 
 - **HTML Reports**: Rendered analysis notebooks with code, outputs, and visualizations
 - **Figures**: Publication-ready figures generated during analysis
 - **RDS Files**: Processed data objects for efficient reuse across notebooks
-
-## License
-
-*To be specified*
-
-## Contact
-
-For questions or more information, contact the repository owner: [@fdecunta](https://github.com/fdecunta)
