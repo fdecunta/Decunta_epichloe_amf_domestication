@@ -1,0 +1,95 @@
+---
+title: Figures
+author: fd
+---
+
+```{r}
+library(ape)
+library(metafor)
+library(orchaRd)
+library(rotl)
+library(ggplot2)
+library(patchwork)
+```
+
+```{r}
+res_overall <- readRDS("../RDS/res_overall.RDS")
+res_mod <- readRDS("../RDS/res2.RDS")
+
+my_colors <- c("wild" = "#88CCEE", "domesticated" = "#CC6677")
+xlabel <- expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)")
+```
+
+```{r}
+p1 <- orchard_plot(
+    res_overall,
+    group = "paper_id",
+    xlab = xlabel,
+    branch.size = 2.5,
+    trunk.size = 1.2,
+    angle = 0,
+    legend.pos = "none"
+) +
+    ggplot2::ylim(-1, 1) + 
+    ggplot2::scale_fill_manual(values = "gray") +
+    ggplot2::scale_color_manual(values = "gray20") +
+    scale_x_discrete(labels = c("Intrcpt" = "Overall")) +
+    theme(
+        legend.text = element_text(size = 8),
+        legend.title = element_text(size = 9),
+        axis.title.y = element_text(margin = margin(r = 20))
+    )
+
+
+p2 <- orchard_plot(
+    res_mod,
+    mod = "kind",
+    group = "paper_id",
+    xlab = xlabel,
+    angle = 0,
+    branch.size = 2.5,
+    trunk.size = 1.2,
+    legend.pos = "bottom.out"
+) +
+    ggplot2::ylim(-1, 1) +
+    theme(
+        legend.text = element_text(size = 8),
+        legend.title = element_text(size = 9),
+        theme(legend.position = "right"),
+        axis.title.y = element_text(margin = margin(t = 20))
+    ) +
+    scale_fill_manual(values = c("#CC6677", "#88CCEE")) +
+    scale_color_manual(values = c("#CC6677", "#88CCEE"))
+
+fig2 <- (p1 / p2) +
+    plot_annotation(tag_levels = 'a', tag_suffix = ')')
+
+
+fig2
+```
+
+
+```{r}
+w <- 6
+h <- 5
+
+ggsave(
+    filename = "../figures/Figure_2.png",
+    plot = fig2,
+    units = "in",
+    width = w,
+    height = h,
+    dpi = 600,
+)
+
+
+ggsave(
+    filename = "../figures/Figure_2.pdf",
+    plot = fig2,
+    units = "in",
+    width = w,
+    height = h,
+    dpi = 600,
+    device = cairo_pdf
+)
+```

@@ -1,0 +1,495 @@
+---
+title: Epichloë effect on AMF colonization
+author: fd
+---
+
+```{r}
+library(ape)
+library(ggplot2)
+library(metafor)
+library(minter)
+library(orchaRd)
+library(rotl)
+```
+
+
+```{r}
+df <- read.csv("../data/data_Decunta2026.csv")
+
+# use total AMF colonization
+df_colonization <- df[df[["variable"]] == "total", ]
+
+# add column with author + year
+
+df_colonization$authoryear <- paste(df_colonization$Author, df_colonization$Year, sep = " ")
+```
+
+## Calculate Effect Sizes
+
+All the data comes from proportions or percentages, so it must be arcsine transformed to be aproximately normal distributed
+
+```{r}
+# Arcsine transformation for the mean 
+# and calculate the associated variance using the formulas 
+# described by Macartney et al. (2022).
+
+# References:
+# - Macartney, Lagisz, & Nakagawa (2022): https://doi.org/10.1016/j.neubiorev.2022.104554
+mean_asin_transf <- function(x) {
+    # Assumes x is a percentage
+    if (any(x < 0 | x > 100)) stop("x must be a percentage between 0 and 100.")
+    asin(sqrt(x / 100))
+}
+
+
+sd_asin_transf <- function(x, sd) {
+    if (any(x < 0 | x > 100)) stop("x must be a percentage between 0 and 100.")
+    if (any(sd < 0)) stop("sd must be non-negative.")
+  
+    m <- x / 100
+    s <- sd / 100
+
+    numerator <- (s^2)
+    denominator <- 4 * m * (1 - m)
+    
+    t_var <- numerator / denominator
+    t_sd <- sqrt(t_var)
+    return(t_sd)    
+}
+```
+
+Transform proportions to percentage before arcsin transformation.
+
+```{r}
+df_colonization[["endo_mean"]] <- with(
+    df_colonization, ifelse(units == "prop", endo_mean * 100, endo_mean)
+)
+
+df_colonization[["endo_sd"]] <- with(
+    df_colonization, ifelse(units == "prop", endo_sd * 100, endo_sd)
+)
+
+df_colonization[["control_mean"]] <- with(
+    df_colonization, ifelse(units == "prop", control_mean * 100, control_mean)
+)
+
+df_colonization$control_sd <- with(
+    df_colonization, ifelse(units == "prop", control_sd * 100, control_sd)
+)
+```
+
+
+```{r}
+summary(df_colonization)
+```
+
+
+Now, do arcsin transformation:
+
+```{r}
+asin_perc <- function(df) {
+    # First copy raw values to transformed columns. Then,
+    # transform only percentage values, and keep the rest intact.
+
+    df[["t_endo_mean"]] <- df[["endo_mean"]]
+    df[["t_endo_sd"]] <- df[["endo_sd"]]
+    df[["t_control_mean"]] <- df[["control_mean"]]
+    df[["t_control_sd"]] <- df[["control_sd"]]
+
+    for (i in 1:nrow(df)) {
+        ## Transform both "perc" and "prop". Both are percentages now
+        if (df[["units"]][i] %in% c("perc", "prop")) {
+            df[["t_endo_mean"]][i] <- mean_asin_transf(x = df[["endo_mean"]][i])
+            df[["t_endo_sd"]][i] <- sd_asin_transf(
+                x = df[["endo_mean"]][i],
+                sd = df[["endo_sd"]][i]
+            )
+
+            df[["t_control_mean"]][i] <- mean_asin_transf(x = df[["control_mean"]][i])
+            df[["t_control_sd"]][i] <- sd_asin_transf(
+                x = df[["control_mean"]][i],
+                sd = df[["control_sd"]][i]
+            )
+        }
+    }
+
+    return(df)
+}
+
+new_df <- asin_perc(df_colonization)
+```
+
+
+## Calculate Effect Sizes
+
+```{r}
+new_df <- lnRR_ind(
+    data = new_df,
+    col_names = c("lnRR", "lnRRv"),
+    Ctrl_mean = t_control_mean,
+    Ctrl_sd = t_control_sd,
+    Ctrl_n = control_n,
+    A_mean = t_endo_mean,
+    A_sd = t_endo_sd,
+    A_n = endo_n
+)
+
+new_df[["es_id"]] <- 1:nrow(new_df)
+```
+
+
+## Phylogenetic non-independence
+
+```{r}
+species <- as.character(unique(new_df$host_sp))
+
+taxa <- tnrs_match_names(species)
+
+tree <- rotl::tol_induced_subtree(taxa$ott_id)
+
+tree$tip.label <- strip_ott_ids(tree$tip.label, remove_underscores = TRUE) # change ids to the names from dataset
+
+tree2 <- compute.brlen(tree)
+
+plot(tree2, label.offset = 0.1, no.margin = TRUE)
+
+phylo_cor <- vcv(tree2, corr = TRUE)
+
+# Rename two species that have different name on the tree
+new_df$host_sp <- ifelse(
+    new_df$host_sp == "Bromus setifolius",
+    "Bromus pictus",
+    new_df$host_sp
+)
+
+new_df$host_sp <- ifelse(
+    new_df$host_sp == "Schedonorus phoenix",
+    "Scolochloa festucacea",
+    new_df$host_sp
+)
+
+new_df$host_sp <- ifelse(
+    new_df$host_sp == "Achnatherum sibiricum",
+    "Stipa sibirica",
+    new_df$host_sp
+)
+
+
+new_df$phylo <- new_df$host_sp
+```
+
+
+```{r}
+## Variance covariance matrix to account for non-independence within study
+VCV <- vcalc(vi = lnRRv,
+             cluster = paper_id, 
+             obs = es_id,
+             data = new_df, 
+             rho = 0.5)
+```
+
+
+## Multilevel meta-analytic model
+
+Find the best random structure, using AIC
+
+```{r}
+res0 <- rma.mv(lnRR,
+              VCV,
+              random = list(~ 1 | paper_id,
+                            ~ 1 | es_id,
+                            ~ 1 | host_sp,
+                            ~ 1 | phylo),
+              R = list(phylo = phylo_cor),
+              method = "ML",
+              test = "t",
+              data = new_df)
+
+
+res1 <- rma.mv(lnRR,
+              VCV,
+              random = list(~ 1 | paper_id,
+                            ~ 1 | host_sp,
+                            ~ 1 | phylo),
+              R = list(phylo = phylo_cor),
+              method = "ML",
+              test = "t",
+              data = new_df)
+
+
+res2 <- rma.mv(lnRR,
+              VCV,
+              random = list(~ 1 | paper_id,
+                            ~ 1 | phylo),
+              R = list(phylo = phylo_cor),
+              method = "ML",
+              test = "t",
+              data = new_df)
+
+
+res3 <- rma.mv(lnRR,
+              VCV,
+              random = list(~ 1 | paper_id),
+              method = "ML",
+              test = "t",
+              data = new_df)
+
+
+res4 <- rma.mv(lnRR,
+              VCV,
+              random = list(~ 1 | phylo),
+              R = list(phylo = phylo_cor),
+              method = "ML",
+              test = "t",
+              data = new_df)
+
+
+AIC(res0, res1, res2, res3, res4)
+
+summary(res0)
+```
+
+
+The lowest AIC is for res0
+
+
+```{r}
+res <- rma.mv(lnRR,
+              VCV,
+              random = list(~ 1 | paper_id,
+                            ~ 1 | es_id,
+                            ~ 1 | host_sp,
+                            ~ 1 | phylo),
+              R = list(phylo = phylo_cor),
+              method = "REML",
+              test = "t",
+              data = new_df)
+
+summary(res)
+```
+
+```{r}
+res_robust <- robust(res, cluster = new_df$paper_id)
+
+res_robust
+```
+
+Quantify heterogeneity:
+
+```{r}
+round(i2_ml(model = res_robust), 2)
+```
+
+```{r}
+saveRDS(res_robust, file = "../RDS/res_overall.RDS")
+```
+
+
+## Plot
+
+```{r, fig.height = 2.5}
+p1 <- orchard_plot(
+    res_robust,
+    group = "paper_id",
+    xlab = "Epichloë effect on AMF colonization (lnRR)",
+    branch.size = 2.5,
+    trunk.size = 1.2
+) +
+    ggplot2::ylim(-1, 1) + 
+    ggplot2::scale_fill_manual(values = "gray") +
+    ggplot2::scale_color_manual(values = "gray20")
+
+p1
+```
+
+## Detect publication bias
+
+### Funnel plot
+
+```{r}
+xlabel <- expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)")
+
+funnel(
+    res,
+    yaxis = 'seinv',
+    level = c(95),
+    shade = c('white'),
+    legend = FALSE,
+    pch = 21,
+    refline = 0,
+    xlab = xlabel,
+    ylab = "Precision"
+) 
+```
+
+
+### Small study effect
+
+
+```{r}
+# compute effective sample size
+effective_sample_size <- function(n1, n2) {
+    sqrt((1 / n1) + (1 / n2))
+}
+
+new_df$ess <- effective_sample_size(new_df$endo_n, new_df$control_n)
+
+smallstudy <- rma.mv(lnRR,
+                  VCV,
+                  mod = ~ ess,
+                  random = list(~ 1 | paper_id,
+                                ~ 1 | es_id,
+                                ~ 1 | host_sp,
+                                ~ 1 | phylo),
+                  R = list(phylo = phylo_cor),
+                  method = "REML",
+                  test = "t",
+                  data = new_df)
+
+summary(smallstudy)
+```
+
+
+```{r}
+robust(smallstudy, cluster = new_df$paper_id)
+```
+
+
+```{r, fig.height = 4}
+bubble_plot(
+    smallstudy,
+    mod = "ess",
+    group = "paper_id",
+    xlab = "Adjusted sampling error",
+    ylab = "Effect size lnRR",
+)
+```
+
+### Time-lag bias
+
+
+```{r}
+new_df$center_year <- c(scale(new_df$Year))
+
+timelag <- rma.mv(lnRR,
+                  VCV,
+                  mod = ~ center_year,
+                  random = list(~ 1 | paper_id,
+                                ~ 1 | es_id,
+                                ~ 1 | host_sp,
+                                ~ 1 | phylo),
+                  R = list(phylo = phylo_cor),
+                  method = "REML",
+                  test = "t",
+                  data = new_df)
+```
+
+
+```{r}
+robust(timelag, cluster = new_df$paper_id)
+```
+
+
+```{r, fig.height = 4}
+bubble_plot(
+    timelag,
+    mod = "center_year",
+    group = "paper_id",
+    xlab = "Year (centered)",
+    ylab = "Effect size lnRR",
+)
+```
+
+## Sensitivity Analysis
+
+### Within study correlation assumption
+
+```{r}
+VCV_hard <- vcalc(vi = lnRRv,
+             cluster = paper_id, 
+             obs = es_id,
+             data = new_df, 
+             rho = 0.8)
+```
+
+
+```{r}
+res_hard <- rma.mv(lnRR,
+              VCV_hard,
+              random = list(~ 1 | paper_id,
+                            ~ 1 | es_id,
+                            ~ 1 | host_sp,
+                            ~ 1 | phylo),
+              R = list(phylo = phylo_cor),
+              method = "REML",
+              test = "t",
+              data = new_df)
+
+robust(res_hard, cluster = new_df$paper_id)
+```
+
+### Leave-One-Out
+
+```{r}
+xlabel <- expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)")
+```
+
+
+```{r}
+vcalc_args <- list(
+    vi = "lnRRv",
+    cluster = "paper_id", 
+    obs = "es_id",
+    rho = 0.5
+)
+
+robust_args <- list(
+    cluster = "paper_id"
+)
+
+phylo_args <- list(
+    tree = tree2,
+    species_colname = "phylo"
+)
+```
+
+
+```{r}
+loo_study <- leave_one_out(
+    res_robust,
+    group = "authoryear",
+    vcalc_args = vcalc_args,
+    robust_args = robust_args,
+    phylo_args = phylo_args
+)
+
+
+loo_study$mod_table |> 
+    ggplot(aes(x = name, ymin = lowerCL, ymax = upperCL, y = estimate)) +
+    geom_pointrange() +
+    theme_minimal() +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    coord_flip() +
+    labs(x = "Study", y = xlabel)
+```
+
+
+```{r}
+loo_spp <- leave_one_out(
+    res_robust,
+    group = "host_sp",
+    vcalc_args = vcalc_args,
+    robust_args = robust_args,
+    phylo_args = phylo_args
+)
+
+
+loo_spp$mod_table |>
+    ggplot(aes(x = name, ymin = lowerCL, ymax = upperCL, y = estimate)) +
+    geom_pointrange() +
+    theme_minimal() +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    coord_flip() +
+    labs(x = "Grass species", y = xlabel)
+
+```

@@ -1,0 +1,53 @@
+---
+title: Data Overview
+author: fd
+---
+
+```{r}
+df <- read.csv("../data/data_Decunta2026.csv")
+```
+
+# Papers by Kind Per Year
+
+
+```{r}
+df_s <- unique(df[ , c("Title", "Year", "kind")])
+
+# order by year
+df_s <- df_s[order(df_s$Year), ]
+
+df_s$cumcount <- ave(as.character(df_s$kind), df_s$kind, FUN = seq_along)
+
+df_s$cumcount <- as.numeric(df_s$cumcount)
+
+df_s <- df_s[ , c("Year", "kind", "cumcount")]
+```
+
+
+```{r}
+library(ggplot2)
+
+df_s
+
+ggplot(data = df_s, aes(x = Year, y = cumcount, group = kind, color = kind)) +
+    geom_step() +
+    ylab("Cummulative papers published") +
+    theme_bw()
+```
+
+
+# Effect Sizes Per Experiment Type
+
+
+```{r}
+# Raw counts
+table(df$kind, df$exp_type)
+
+# Percentages (row-wise)
+prop.table(table(df$kind, df$exp_type), margin = 1) * 100
+```
+
+
+```{r}
+plot(table(df$kind, df$exp_type))
+```
