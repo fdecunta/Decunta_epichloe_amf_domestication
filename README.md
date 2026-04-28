@@ -4,7 +4,7 @@ Decunta, F.A, Giachetti, V.I, Pérez L.I, Gundel P.
 
 ## Overview
 
-This repository contains all the data and code with the meta-analysis. Rmarkdown notebooks contains code for the statistical analysis and the creation of the plots.
+This repository contains all the data and code used in the meta-analysis. The code is in Rmarkdown notebooks and can be exported to html. A __Makefile__ is provided for reproducibility.
 
 ## Directory Structure
 
@@ -22,32 +22,10 @@ This repository contains all the data and code with the meta-analysis. Rmarkdown
 └── Makefile            # Build automation
 ```
 
-## Notebooks
-
-The analysis is organized into the following sequential notebooks:
-
-- **00_data_overview.Rmd** - Initial data exploration and summary statistics
-- **01_AMF.Rmd** - Arbuscular mycorrhizal fungi analysis
-- **02_AMF_wild_vs_dom.Rmd** - Comparative analysis between wild and domesticated AMF
-- **03_Figure_1.Rmd** - Generation Figure 1
-- **04_Figure_2.Rmd** - Generation Figure 2
-
 ## Running the Analysis
 
-Build all notebooks and generate HTML reports:
+Clean previous outputs, build all notebooks and generate HTML reports:
 
 ```bash
-make all
+make clean all
 ```
-
-Clean all generated outputs:
-
-```bash
-make clean
-```
-
-## Output Files
-
-- **HTML Reports**: Rendered analysis notebooks with code, outputs, and visualizations
-- **Figures**: Publication-ready figures generated during analysis
-- **RDS Files**: Processed data objects for efficient reuse across notebooks
