@@ -1,4 +1,4 @@
-# Plant domestication shifts within-host symbiont interactions from facilitation to competition: evidence from Epichloë endophytes and arbuscular mycorrhizal fungi
+# Plant domestication shifts within-host symbiont interactions from facilitation to competition: evidence from _Epichloë_ endophytes and arbuscular mycorrhizal fungi
 
 Decunta, F.A, Giachetti, V.I, Pérez L.I, Gundel P.
 
