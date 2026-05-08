@@ -66,7 +66,7 @@ map <- ggplot() +
     panel.grid.minor = element_blank() 
   ) +
   scale_fill_manual(
-      name = "Grass origin",
+      name = "Domestication status",
       labels = c("domesticated" = "Domesticated", "wild" = "Wild"),
       values = c("#CC6677", "#88CCEE")
   ) 
