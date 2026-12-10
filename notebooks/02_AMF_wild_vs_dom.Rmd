@@ -8,7 +8,6 @@ library(ape)
 library(metafor)
 library(minter)
 library(orchaRd)
-library(rotl)
 ```
 
 
@@ -23,41 +22,10 @@ df_colonization$authoryear <- paste(df_colonization$Author, df_colonization$Year
 
 ## Calculate Effect Sizes
 
-All the data comes from proportions or percentages, so it must be arcsine transformed to be aproximately normal distributed
+We compute the untransformed log response ratio (`lnRR`) directly on AMF colonization means and standard deviations. Proportions (`units == "prop"`) are multiplied by 100 for readability; because `lnRR` is scale-invariant, it combines percentages, proportions, counts, and absolute colonization on a common multiplicative scale and permits valid relative percentage-change back-transformation via `(exp(x) - 1) * 100`. A proportions-only sensitivity analysis (`k = 54`) comparing arcsine-square-root transformed vs. raw `lnRR` is provided at the end of this notebook.
 
 ```{r}
-# Arcsine transformation for the mean 
-# and calculate the associated variance using the formulas 
-# described by Macartney et al. (2022).
-
-# References:
-# - Macartney, Lagisz, & Nakagawa (2022): https://doi.org/10.1016/j.neubiorev.2022.104554
-mean_asin_transf <- function(x) {
-    # Assumes x is a percentage
-    if (any(x < 0 | x > 100)) stop("x must be a percentage between 0 and 100.")
-    asin(sqrt(x / 100))
-}
-
-
-sd_asin_transf <- function(x, sd) {
-    if (any(x < 0 | x > 100)) stop("x must be a percentage between 0 and 100.")
-    if (any(sd < 0)) stop("sd must be non-negative.")
-  
-    m <- x / 100
-    s <- sd / 100
-
-    numerator <- (s^2)
-    denominator <- 4 * m * (1 - m)
-    
-    t_var <- numerator / denominator
-    t_sd <- sqrt(t_var)
-    return(t_sd)    
-}
-```
-
-Transform proportions to percentage before arcsin transformation.
-
-```{r}
+# Convert proportions to percentages for readability (lnRR is scale-invariant)
 df_colonization[["endo_mean"]] <- with(
     df_colonization, ifelse(units == "prop", endo_mean * 100, endo_mean)
 )
@@ -81,20 +49,838 @@ summary(df_colonization)
 ```
 
 
-Now, do arcsin transformation:
+```{r}
+new_df <- lnRR_ind(
+    data = df_colonization,
+    col_names = c("lnRR", "lnRRv"),
+    Ctrl_mean = control_mean,
+    Ctrl_sd = control_sd,
+    Ctrl_n = control_n,
+    A_mean = endo_mean,
+    A_sd = endo_sd,
+    A_n = endo_n
+)
+
+new_df[["es_id"]] <- 1:nrow(new_df)
+```
+
+## Phylogenetic non-independence
+
+We use the time-calibrated Poaceae subtree generated with **`V.PhyloMaker2`** (`phylo.maker()`, scenario S3; Jin & Qian, 2022) from the **`GBOTB.extended.WP`** vascular plant megatree backbone (derived from Smith & Brown, 2018) with fossil-calibrated branch lengths (in Myr), saved in `data/phylo_VPhyloMaker2.tre` (built by `scripts/build_phylo.R`). Six of the 11 dataset species are directly pruned from `GBOTB.extended.WP` (*Achnatherum sibiricum*, *Elymus hystrix*, *Hordeum comosum*, *Leymus chinensis*, *Lolium multiflorum*, and *Lolium perenne*), and five (*Ammophila breviligulata*, *Bromus auleticus*, *Bromus setifolius*, *Festuca arundinacea*, and *Poa bonariensis*) are bound at their respective genus nodes under scenario S3, yielding a fully resolved ultrametric binary tree (crown height 23.85 Myr).
 
 ```{r}
-asin_perc <- function(df) {
-    # First copy raw values to transformed columns. Then,
-    # transform only percentage values, and keep the rest intact.
+full_tree <- ape::read.tree("../data/phylo_VPhyloMaker2.tre")
+full_tree$tip.label <- gsub("_", " ", full_tree$tip.label)
 
+stopifnot(all(unique(new_df$host_sp) %in% full_tree$tip.label))
+stopifnot(all(full_tree$tip.label %in% unique(new_df$host_sp)))
+
+plot(full_tree, label.offset = 1, main = "Dated Poaceae Phylogeny (V.PhyloMaker2, GBOTB.extended.WP, S3)")
+axisPhylo()
+
+phylo_cor <- vcv(full_tree, corr = TRUE)
+round(phylo_cor, 3)
+
+new_df$phylo <- new_df$host_sp
+```
+
+## Per-Species Observed Summary
+
+```{r}
+sp_summary <- do.call(rbind, lapply(split(new_df, new_df$host_sp), function(d) {
+    data.frame(
+        host_sp   = d$host_sp[1],
+        kind      = d$kind[1],
+        n_obs     = nrow(d),
+        n_papers  = length(unique(d$paper_id)),
+        mean_lnRR = round(mean(d$lnRR), 3),
+        wt_mean   = round(weighted.mean(d$lnRR, 1 / d$lnRRv), 3),
+        min_lnRR  = round(min(d$lnRR), 3),
+        max_lnRR  = round(max(d$lnRR), 3)
+    )
+}))
+sp_summary <- sp_summary[order(sp_summary$kind, sp_summary$mean_lnRR), ]
+print(sp_summary, row.names = FALSE)
+```
+
+```{r}
+## Variance-covariance matrix to account for non-independence within studies
+VCV <- vcalc(
+    vi = lnRRv,
+    cluster = paper_id,
+    obs = es_id,
+    data = new_df,
+    rho = 0.5
+)
+```
+
+## Primary Multilevel Phylogenetic Model (`dfs = "contain"`)
+
+We fit both:
+- `res_nested_means` (`mods = ~ kind - 1`): estimates individual group means ($\beta_{\text{domesticated}}$, $\beta_{\text{wild}}$) against zero.
+- `res_nested_diff` (`mods = ~ kind`): directly tests the difference (contrast) between wild and domesticated grasses ($\Delta \text{lnRR} = \beta_{\text{wild}} - \beta_{\text{domesticated}}$, $df_1 = 1, df_2 = 9$).
+
+```{r}
+res_nested_means <- rma.mv(
+    lnRR,
+    VCV,
+    mods = ~ kind - 1,
+    random = list(
+        ~ 1 | paper_id,
+        ~ 1 | es_id,
+        ~ 1 | host_sp,
+        ~ 1 | phylo
+    ),
+    R = list(phylo = phylo_cor),
+    method = "REML",
+    test = "t",
+    dfs = "contain",
+    data = new_df
+)
+
+summary(res_nested_means)
+
+res_nested_diff <- rma.mv(
+    lnRR,
+    VCV,
+    mods = ~ kind,
+    random = list(
+        ~ 1 | paper_id,
+        ~ 1 | es_id,
+        ~ 1 | host_sp,
+        ~ 1 | phylo
+    ),
+    R = list(phylo = phylo_cor),
+    method = "REML",
+    test = "t",
+    dfs = "contain",
+    data = new_df
+)
+
+summary(res_nested_diff)
+```
+
+```{r}
+E <- residuals(res_nested_diff, type = "pearson")
+
+par(mfrow = c(1, 2))
+hist(E)
+qqnorm(E)
+qqline(E)
+```
+
+### Heterogeneity & Explained Variance
+
+```{r}
+round(i2_ml(res_nested_diff), 2)
+round(r2_ml(res_nested_diff), 4)
+
+# Relative percentage change for domesticated and wild groups
+rel_perc <- function(x) (exp(x) - 1) * 100
+group_pct <- data.frame(
+    group    = rownames(res_nested_means$beta),
+    lnRR     = as.numeric(res_nested_means$beta),
+    ci_lb    = res_nested_means$ci.lb,
+    ci_ub    = res_nested_means$ci.ub,
+    pct_est  = round(rel_perc(as.numeric(res_nested_means$beta)), 2),
+    pct_lb   = round(rel_perc(res_nested_means$ci.lb), 2),
+    pct_ub   = round(rel_perc(res_nested_means$ci.ub), 2),
+    pval     = res_nested_means$pval
+)
+print(group_pct, row.names = FALSE)
+
+saveRDS(res_nested_means, file = "../RDS/res2.RDS")
+saveRDS(res_nested_diff, file = "../RDS/res_nested_diff.RDS")
+```
+
+## Phylogeny vs. Domestication: ML Likelihood Ratio Tests & REML Comparison
+
+Because REML likelihoods are not comparable across models with
+different fixed effects, we evaluate both entry orders of phylogeny
+and domestication formally using maximum likelihood across the 2 × 2
+ nested model grid on the baseline random-effects structure:
+
+- `m_ml_base` (`~ 1`, baseline `paper_id + es_id`)
+- `m_ml_phylo` (`~ 1 + phylo`)
+- `m_ml_dom` (`~ kind`)
+- `m_ml_both` (`~ kind + phylo`)
+
+We also report the corresponding REML parameter comparison (`m_phylo_only`, `m_no_phylo`, and `res_nested_diff`) to transparently document the standard-error inflation, `F`-statistic reduction, and phylogenetic heterogeneity shift when phylogeny and domestication are modeled together versus separately.
+
+```{r}
+# 2x2 nested ML models on baseline paper_id + es_id
+m_ml_base <- rma.mv(
+    lnRR, VCV,
+    mods = ~ 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id),
+    method = "ML",
+    data = new_df
+)
+
+m_ml_phylo <- rma.mv(
+    lnRR, VCV,
+    mods = ~ 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "ML",
+    data = new_df
+)
+
+m_ml_dom <- rma.mv(
+    lnRR, VCV,
+    mods = ~ kind,
+    random = list(~ 1 | paper_id, ~ 1 | es_id),
+    method = "ML",
+    data = new_df
+)
+
+m_ml_both <- rma.mv(
+    lnRR, VCV,
+    mods = ~ kind,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "ML",
+    data = new_df
+)
+
+lrt_phylo_first     <- anova(m_ml_phylo, m_ml_base)
+lrt_dom_given_phylo <- anova(m_ml_both, m_ml_phylo)
+lrt_dom_first       <- anova(m_ml_dom, m_ml_base)
+lrt_phylo_given_dom <- anova(m_ml_both, m_ml_dom)
+
+d_phylo_first     <- lrt_phylo_first$LRT
+d_dom_given_phylo <- lrt_dom_given_phylo$LRT
+d_dom_first       <- lrt_dom_first$LRT
+d_phylo_given_dom <- lrt_phylo_given_dom$LRT
+d_total           <- 2 * (as.numeric(logLik(m_ml_both)) - as.numeric(logLik(m_ml_base)))
+d_shared          <- d_dom_first - d_dom_given_phylo
+shared_frac       <- d_shared / d_dom_first
+
+ml_lrt_table <- data.frame(
+    order    = c("Order 1 (phylo first)", "Order 1 (phylo first)", "Order 2 (kind first)", "Order 2 (kind first)"),
+    step     = c("+phylo", "+kind | phylo", "+kind", "+phylo | kind"),
+    ll_red   = round(c(logLik(m_ml_base), logLik(m_ml_phylo), logLik(m_ml_base), logLik(m_ml_dom)), 4),
+    ll_full  = round(c(logLik(m_ml_phylo), logLik(m_ml_both), logLik(m_ml_dom), logLik(m_ml_both)), 4),
+    LRT_dev  = round(c(d_phylo_first, d_dom_given_phylo, d_dom_first, d_phylo_given_dom), 4),
+    df       = c(1, 1, 1, 1),
+    pval     = signif(c(lrt_phylo_first$pval, lrt_dom_given_phylo$pval, lrt_dom_first$pval, lrt_phylo_given_dom$pval), 4)
+)
+
+print(ml_lrt_table, row.names = FALSE)
+
+cat(sprintf(
+    "\nML deviance partitioning (total deviance = %.4f):\n  Shared deviance (kind & phylo)  = %.4f (%.1f%% of +kind deviance)\n  Unique deviance (+kind | phylo) = %.4f (p = %.5f)\n  Unique deviance (+phylo | kind) = %.4f (p = %.5f)\n",
+    d_total,
+    d_shared, 100 * shared_frac,
+    d_dom_given_phylo, lrt_dom_given_phylo$pval,
+    d_phylo_given_dom, lrt_phylo_given_dom$pval
+))
+
+# REML comparison: SE inflation, F-drop, and variance components
+m_phylo_only <- rma.mv(
+    lnRR,
+    VCV,
+    mods = ~ 1,
+    random = list(
+        ~ 1 | paper_id,
+        ~ 1 | es_id,
+        ~ 1 | host_sp,
+        ~ 1 | phylo
+    ),
+    R = list(phylo = phylo_cor),
+    method = "REML",
+    test = "t",
+    dfs = "contain",
+    data = new_df
+)
+
+m_no_phylo <- rma.mv(
+    lnRR,
+    VCV,
+    mods = ~ kind,
+    random = list(
+        ~ 1 | paper_id,
+        ~ 1 | es_id,
+        ~ 1 | host_sp
+    ),
+    method = "REML",
+    test = "t",
+    dfs = "contain",
+    data = new_df
+)
+
+i2_phylo_only <- i2_ml(m_phylo_only)
+i2_no_phylo   <- i2_ml(m_no_phylo)
+i2_full       <- i2_ml(res_nested_diff)
+
+r2_no_phylo <- r2_ml(m_no_phylo)
+r2_full     <- r2_ml(res_nested_diff)
+
+reml_comparison <- data.frame(
+    model       = c("m_phylo_only (no kind)", "m_no_phylo (kind, no phylo)", "m_full (kind + phylo)"),
+    diff_est    = c(NA, m_no_phylo$beta["kindwild", 1], res_nested_diff$beta["kindwild", 1]),
+    diff_se     = c(NA, m_no_phylo$se[2], res_nested_diff$se[2]),
+    diff_ci_lb  = c(NA, m_no_phylo$ci.lb[2], res_nested_diff$ci.lb[2]),
+    diff_ci_ub  = c(NA, m_no_phylo$ci.ub[2], res_nested_diff$ci.ub[2]),
+    df          = c(m_phylo_only$ddf[1], m_no_phylo$ddf[2], res_nested_diff$ddf[2]),
+    QM          = c(NA, m_no_phylo$QM, res_nested_diff$QM),
+    QMp         = c(NA, m_no_phylo$QMp, res_nested_diff$QMp),
+    R2_marginal = c(NA, r2_no_phylo["R2_marginal"], r2_full["R2_marginal"]),
+    I2_total    = c(i2_phylo_only["I2_Total"], i2_no_phylo["I2_Total"], i2_full["I2_Total"]),
+    I2_host_sp  = c(i2_phylo_only["I2_host_sp"], i2_no_phylo["I2_host_sp"], i2_full["I2_host_sp"]),
+    I2_phylo    = c(i2_phylo_only["I2_phylo"], NA, i2_full["I2_phylo"])
+)
+
+print(reml_comparison, row.names = FALSE)
+
+```
+
+## Conservative Check: Two-Stage Species-Level PGLS ($N = 11$ Species Means)
+
+As an additional conservative check, we first fit a joint multilevel Stage-1 model
+to estimate all 11 species-level means and their full estimation variance-covariance
+matrix. We then fit a phylogenetic generalized least-squares (PGLS) meta-regression
+across the 11 species using `vcov(m_stage1)`.
+
+```{r}
+m_stage1 <- rma.mv(
+    lnRR, VCV,
+    mods = ~ host_sp - 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id),
+    method = "REML",
+    data = new_df
+)
+
+V_stage1 <- vcov(m_stage1)
+sp_names <- sub("^host_sp", "", rownames(m_stage1$b))
+stopifnot(identical(paste0("host_sp", sp_names), rownames(V_stage1)))
+stopifnot(identical(paste0("host_sp", sp_names), colnames(V_stage1)))
+
+sp_meta <- do.call(rbind, lapply(sp_names, function(sp) {
+    d <- new_df[new_df$host_sp == sp, ]
+    data.frame(
+        host_sp  = sp,
+        kind     = d$kind[1],
+        k        = nrow(d),
+        n_papers = length(unique(d$paper_id)),
+        stringsAsFactors = FALSE
+    )
+}))
+
+sp_df <- data.frame(
+    host_sp  = sp_meta$host_sp,
+    kind     = sp_meta$kind,
+    k        = sp_meta$k,
+    n_papers = sp_meta$n_papers,
+    yi       = as.numeric(m_stage1$b),
+    se       = as.numeric(m_stage1$se),
+    ci.lb    = as.numeric(m_stage1$ci.lb),
+    ci.ub    = as.numeric(m_stage1$ci.ub),
+    phylo    = sp_meta$host_sp,
+    stringsAsFactors = FALSE
+)
+rownames(sp_df) <- NULL
+
+saveRDS(list(sp_df = sp_df, V = V_stage1), file = "../RDS/sp_stage1.RDS")
+print(sp_df, row.names = FALSE)
+
+res_sp_pgls <- rma.mv(
+    yi, V_stage1,
+    mods = ~ kind,
+    random = ~ 1 | phylo,
+    R = list(phylo = phylo_cor),
+    method = "REML",
+    test = "t",
+    dfs = "contain",
+    data = sp_df
+)
+
+summary(res_sp_pgls)
+round(i2_ml(res_sp_pgls), 2)
+# Note: orchaRd::r2_ml() treats the sole random effect (~ 1 | phylo) as residual
+# variance in a 1-RE model, so R2_conditional equals R2_marginal (only R2_marginal is meaningful).
+round(r2_ml(res_sp_pgls), 4)
+```
+
+## Test for Bias
+
+### Funnel plot
+
+```{r}
+funnel(
+    res_nested_diff,
+    yaxis = "seinv",
+    level = c(95),
+    shade = c("white"),
+    legend = FALSE,
+    pch = 21,
+    refline = 0,
+    xlab = "Residuals (lnRR)",
+    ylab = "Precision"
+)
+```
+
+### Moderated Publication-Bias Checks (Time-Lag & Small-Study Effects)
+
+We test for time-lag bias (`center_year`) and small-study bias (effective
+sample size metric `ess = sqrt(1 / endo_n + 1 / control_n)`) jointly with
+domestication status (`kind`) under the primary four-level phylogenetic
+specification (`dfs = "contain"`).
+
+```{r}
+# z-standardized publication year (mean = 2012.95, SD = 7.924 yr; slopes are per SD)
+new_df$center_year <- as.numeric(scale(new_df$Year))
+# adjusted sampling error: sqrt(1/n1 + 1/n2) = 2 / sqrt(n_tilde)
+new_df$ess         <- sqrt(1 / new_df$endo_n + 1 / new_df$control_n)
+
+m_bias_year <- rma.mv(
+    lnRR, VCV,
+    mods = ~ kind + center_year,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML",
+    test = "t",
+    dfs = "contain",
+    data = new_df
+)
+summary(m_bias_year)
+
+m_bias_ess <- rma.mv(
+    lnRR, VCV,
+    mods = ~ kind + ess,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML",
+    test = "t",
+    dfs = "contain",
+    data = new_df
+)
+summary(m_bias_ess)
+```
+
+## Sensitivity Analysis
+
+### Strong correlation between sampling variances ($\rho = 0.8$)
+
+```{r}
+VCV_hard <- vcalc(
+    vi = lnRRv,
+    cluster = paper_id,
+    obs = es_id,
+    data = new_df,
+    rho = 0.8
+)
+
+res_hard_means <- rma.mv(
+    lnRR, VCV_hard,
+    mods = ~ kind - 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = new_df
+)
+summary(res_hard_means)
+
+res_hard_diff <- rma.mv(
+    lnRR, VCV_hard,
+    mods = ~ kind,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = new_df
+)
+summary(res_hard_diff)
+```
+
+### Leave-One-Out Analyses (`dfs = "contain"`)
+
+Note that individual subgroup means ($\hat{\beta}_{\text{wild}}$, $\hat{\beta}_{\text{dom}}$) have wider 95% confidence intervals than the between-group contrast because positive phylogenetic covariance shared across the Poaceae tree cancels in the contrast variance: $\text{Var}(\hat{\beta}_{\text{wild}} - \hat{\beta}_{\text{dom}}) = \text{Var}(\hat{\beta}_{\text{wild}}) + \text{Var}(\hat{\beta}_{\text{dom}}) - 2\,\text{Cov}(\hat{\beta}_{\text{wild}}, \hat{\beta}_{\text{dom}})$. Consequently, the wild-vs.-domesticated contrast remains consistently significant even if an individual subgroup CI crosses zero in some leave-one-out iterations.
+
+```{r}
+library(ggplot2)
+library(patchwork)
+
+my_colors <- c("wild" = "#88CCEE", "domesticated" = "#CC6677")
+xlabel <- expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)")
+
+# Helper for LOO fits: try default nlminb tolerance first, falling back to
+# rel.tol = 1e-8 only if a variance component hits the zero boundary
+fit_loo_rma <- function(yi, V, mods, phylo_mat, dat) {
+    tryCatch(
+        rma.mv(
+            yi, V,
+            mods = mods,
+            random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+            R = list(phylo = phylo_mat),
+            method = "REML", test = "t", dfs = "contain", data = dat
+        ),
+        error = function(e) {
+            rma.mv(
+                yi, V,
+                mods = mods,
+                random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+                R = list(phylo = phylo_mat),
+                method = "REML", test = "t", dfs = "contain",
+                control = list(rel.tol = 1e-8), data = dat
+            )
+        }
+    )
+}
+```
+
+#### Leave one study out (Group Means + Wild–Domesticated Contrast)
+
+```{r, warning=FALSE}
+study <- unique(new_df$authoryear)
+
+study_loo <- data.frame(
+    study    = rep(study, each = 2),
+    kind     = c("wild", "domesticated"),
+    estimate = numeric(length(study) * 2),
+    ci_lb    = numeric(length(study) * 2),
+    ci_ub    = numeric(length(study) * 2)
+)
+
+study_diff_loo <- data.frame(
+    study    = study,
+    diff_est = numeric(length(study)),
+    se       = numeric(length(study)),
+    ci_lb    = numeric(length(study)),
+    ci_ub    = numeric(length(study)),
+    f_value  = numeric(length(study)),
+    p_value  = numeric(length(study))
+)
+
+for (i in seq_along(study)) {
+    tmp_df <- new_df[new_df[["authoryear"]] != study[i], ]
+    tmp_df$host_sp <- droplevels(as.factor(tmp_df$host_sp))
+    tmp_df$phylo   <- tmp_df$host_sp
+
+    missing_spp <- setdiff(full_tree$tip.label, levels(tmp_df$phylo))
+    tmp_tree <- if (length(missing_spp) > 0) drop.tip(full_tree, missing_spp) else full_tree
+    tmp_phylo_cor <- vcv(tmp_tree, corr = TRUE)
+
+    tmp_VCV <- vcalc(
+        vi = lnRRv,
+        cluster = paper_id,
+        obs = es_id,
+        data = tmp_df,
+        rho = 0.5
+    )
+
+    # 1. Group means (mods = ~ kind - 1)
+    tmp_res_means <- fit_loo_rma(tmp_df$lnRR, tmp_VCV, ~ kind - 1, tmp_phylo_cor, tmp_df)
+
+    dom_row  <- which(rownames(tmp_res_means$beta) == "kinddomesticated")
+    wild_row <- which(rownames(tmp_res_means$beta) == "kindwild")
+
+    study_loo[study_loo$study == study[i] & study_loo$kind == "domesticated", "estimate"] <- tmp_res_means$beta[dom_row, 1]
+    study_loo[study_loo$study == study[i] & study_loo$kind == "domesticated", "ci_lb"]    <- tmp_res_means$ci.lb[dom_row]
+    study_loo[study_loo$study == study[i] & study_loo$kind == "domesticated", "ci_ub"]    <- tmp_res_means$ci.ub[dom_row]
+
+    study_loo[study_loo$study == study[i] & study_loo$kind == "wild", "estimate"] <- tmp_res_means$beta[wild_row, 1]
+    study_loo[study_loo$study == study[i] & study_loo$kind == "wild", "ci_lb"]    <- tmp_res_means$ci.lb[wild_row]
+    study_loo[study_loo$study == study[i] & study_loo$kind == "wild", "ci_ub"]    <- tmp_res_means$ci.ub[wild_row]
+
+    # 2. Wild - Domesticated contrast (mods = ~ kind)
+    tmp_res_diff <- fit_loo_rma(tmp_df$lnRR, tmp_VCV, ~ kind, tmp_phylo_cor, tmp_df)
+
+    diff_row <- which(rownames(tmp_res_diff$beta) == "kindwild")
+    study_diff_loo$diff_est[i] <- tmp_res_diff$beta[diff_row, 1]
+    study_diff_loo$se[i]       <- tmp_res_diff$se[diff_row]
+    study_diff_loo$ci_lb[i]    <- tmp_res_diff$ci.lb[diff_row]
+    study_diff_loo$ci_ub[i]    <- tmp_res_diff$ci.ub[diff_row]
+    study_diff_loo$f_value[i]  <- tmp_res_diff$QM
+    study_diff_loo$p_value[i]  <- tmp_res_diff$QMp
+}
+
+print(study_diff_loo, row.names = FALSE)
+
+study_dom  <- study_loo[study_loo$kind == "domesticated", ]
+study_wild <- study_loo[study_loo$kind == "wild", ]
+cat(sprintf(
+    "\nLeave-one-study-out summary (N = %d studies):\n  Domesticated 95%% CI crosses 0: %d/%d\n  Wild 95%% CI crosses 0:         %d/%d\n  Contrast (Wild - Domesticated): min = %.4f, max = %.4f, max p = %.5f (%d/%d p < 0.05)\n",
+    nrow(study_diff_loo),
+    sum(study_dom$ci_lb <= 0 & study_dom$ci_ub >= 0), nrow(study_dom),
+    sum(study_wild$ci_lb <= 0 & study_wild$ci_ub >= 0), nrow(study_wild),
+    min(study_diff_loo$diff_est), max(study_diff_loo$diff_est),
+    max(study_diff_loo$p_value),
+    sum(study_diff_loo$p_value < 0.05), nrow(study_diff_loo)
+))
+```
+
+```{r, fig.width = 11, fig.height = 7}
+clean_ay <- function(x) {
+    x <- gsub("et al ", "et al. ", x, fixed = TRUE)
+    x <- gsub("Muller ", "Müller ", x, fixed = TRUE)
+    x
+}
+
+study_loo$study      <- clean_ay(study_loo$study)
+study_diff_loo$study <- clean_ay(study_diff_loo$study)
+
+p_study_means <- study_loo |>
+    ggplot(aes(x = study, y = estimate, ymin = ci_lb, ymax = ci_ub, color = kind)) +
+    geom_pointrange(position = position_dodge(width = 0.4), size = 0.4) +
+    coord_flip() +
+    theme_classic() +
+    labs(
+        x = "Excluded study",
+        y = xlabel,
+        color = "Domestication status",
+        title = "Group means"
+    ) +
+    geom_hline(yintercept = 0, linetype = "dotted") +
+    scale_color_manual(
+        values = my_colors,
+        labels = c("domesticated" = "Domesticated", "wild" = "Wild")
+    ) +
+    theme(legend.position = "bottom", plot.title = element_text(hjust = 0.5))
+
+p_study_diff <- study_diff_loo |>
+    ggplot(aes(x = study, y = diff_est, ymin = ci_lb, ymax = ci_ub)) +
+    geom_pointrange(color = "#332288", size = 0.4) +
+    coord_flip() +
+    theme_classic() +
+    labs(
+        x = NULL,
+        y = expression("Difference: Wild " - " Domesticated (" * Delta * "lnRR)"),
+        title = "Wild vs. Domesticated contrast"
+    ) +
+    geom_hline(yintercept = res_nested_diff$beta["kindwild", 1], linetype = "dashed", color = "gray50") +
+    geom_hline(yintercept = 0, linetype = "dotted") +
+    theme(
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        plot.title = element_text(hjust = 0.5)
+    )
+
+p_study_loo <- (p_study_means | p_study_diff) +
+    plot_layout(guides = "collect") +
+    plot_annotation(tag_levels = "a", tag_suffix = ")") &
+    theme(legend.position = "bottom")
+
+p_study_loo
+
+ggsave(
+    plot = p_study_loo,
+    filename = "../figures/Figure_S7_LOO_study.png",
+    units = "in", width = 11, height = 7, dpi = 600
+)
+ggsave(
+    plot = p_study_loo,
+    filename = "../figures/Figure_S7_LOO_study.pdf",
+    units = "in", width = 11, height = 7, dpi = 600, device = cairo_pdf
+)
+```
+
+#### Leave one species out (Group Means + Wild–Domesticated Contrast)
+
+```{r, warning=FALSE}
+spp <- unique(new_df$host_sp)
+
+spp_loo <- data.frame(
+    spp      = rep(spp, each = 2),
+    kind     = c("wild", "domesticated"),
+    estimate = numeric(length(spp) * 2),
+    ci_lb    = numeric(length(spp) * 2),
+    ci_ub    = numeric(length(spp) * 2)
+)
+
+spp_diff_loo <- data.frame(
+    spp      = spp,
+    diff_est = numeric(length(spp)),
+    se       = numeric(length(spp)),
+    ci_lb    = numeric(length(spp)),
+    ci_ub    = numeric(length(spp)),
+    f_value  = numeric(length(spp)),
+    p_value  = numeric(length(spp))
+)
+
+stopifnot(all(as.character(spp) %in% full_tree$tip.label))
+
+for (i in seq_along(spp)) {
+    tmp_df <- new_df[new_df[["host_sp"]] != spp[i], ]
+    tmp_df$host_sp <- droplevels(as.factor(tmp_df$host_sp))
+    tmp_df$phylo   <- tmp_df$host_sp
+
+    tmp_tree <- drop.tip(full_tree, as.character(spp[i]))
+    tmp_phylo_cor <- vcv(tmp_tree, corr = TRUE)
+
+    stopifnot(all(levels(tmp_df$phylo) %in% rownames(tmp_phylo_cor)))
+    stopifnot(all(rownames(tmp_phylo_cor) %in% levels(tmp_df$phylo)))
+
+    tmp_VCV <- vcalc(
+        vi = lnRRv,
+        cluster = paper_id,
+        obs = es_id,
+        data = tmp_df,
+        rho = 0.5
+    )
+
+    # 1. Group means (mods = ~ kind - 1)
+    tmp_res_means <- fit_loo_rma(tmp_df$lnRR, tmp_VCV, ~ kind - 1, tmp_phylo_cor, tmp_df)
+
+    dom_row  <- which(rownames(tmp_res_means$beta) == "kinddomesticated")
+    wild_row <- which(rownames(tmp_res_means$beta) == "kindwild")
+
+    spp_loo[spp_loo$spp == spp[i] & spp_loo$kind == "domesticated", "estimate"] <- tmp_res_means$beta[dom_row, 1]
+    spp_loo[spp_loo$spp == spp[i] & spp_loo$kind == "domesticated", "ci_lb"]    <- tmp_res_means$ci.lb[dom_row]
+    spp_loo[spp_loo$spp == spp[i] & spp_loo$kind == "domesticated", "ci_ub"]    <- tmp_res_means$ci.ub[dom_row]
+
+    spp_loo[spp_loo$spp == spp[i] & spp_loo$kind == "wild", "estimate"] <- tmp_res_means$beta[wild_row, 1]
+    spp_loo[spp_loo$spp == spp[i] & spp_loo$kind == "wild", "ci_lb"]    <- tmp_res_means$ci.lb[wild_row]
+    spp_loo[spp_loo$spp == spp[i] & spp_loo$kind == "wild", "ci_ub"]    <- tmp_res_means$ci.ub[wild_row]
+
+    # 2. Wild - Domesticated contrast (mods = ~ kind)
+    tmp_res_diff <- fit_loo_rma(tmp_df$lnRR, tmp_VCV, ~ kind, tmp_phylo_cor, tmp_df)
+
+    diff_row <- which(rownames(tmp_res_diff$beta) == "kindwild")
+    spp_diff_loo$diff_est[i] <- tmp_res_diff$beta[diff_row, 1]
+    spp_diff_loo$se[i]       <- tmp_res_diff$se[diff_row]
+    spp_diff_loo$ci_lb[i]    <- tmp_res_diff$ci.lb[diff_row]
+    spp_diff_loo$ci_ub[i]    <- tmp_res_diff$ci.ub[diff_row]
+    spp_diff_loo$f_value[i]  <- tmp_res_diff$QM
+    spp_diff_loo$p_value[i]  <- tmp_res_diff$QMp
+}
+
+print(spp_loo, row.names = FALSE)
+print(spp_diff_loo, row.names = FALSE)
+
+spp_dom  <- spp_loo[spp_loo$kind == "domesticated", ]
+spp_wild <- spp_loo[spp_loo$kind == "wild", ]
+cat(sprintf(
+    "\nLeave-one-species-out summary (N = %d species):\n  Domesticated 95%% CI crosses 0: %d/%d\n  Wild 95%% CI crosses 0:         %d/%d\n  Contrast (Wild - Domesticated): min = %.4f, max = %.4f, max p = %.5f (%d/%d p < 0.05)\n",
+    nrow(spp_diff_loo),
+    sum(spp_dom$ci_lb <= 0 & spp_dom$ci_ub >= 0), nrow(spp_dom),
+    sum(spp_wild$ci_lb <= 0 & spp_wild$ci_ub >= 0), nrow(spp_wild),
+    min(spp_diff_loo$diff_est), max(spp_diff_loo$diff_est),
+    max(spp_diff_loo$p_value),
+    sum(spp_diff_loo$p_value < 0.05), nrow(spp_diff_loo)
+))
+```
+
+```{r, fig.width = 10, fig.height = 5}
+p_spp_means <- spp_loo |>
+    ggplot(aes(x = spp, y = estimate, ymin = ci_lb, ymax = ci_ub, color = kind)) +
+    geom_pointrange(position = position_dodge(width = 0.4)) +
+    coord_flip() +
+    theme_classic(base_size = 13) +
+    labs(
+        x = "Excluded host species",
+        y = xlabel,
+        color = "Domestication status",
+        title = "Group means"
+    ) +
+    geom_hline(yintercept = 0, linetype = "dotted") +
+    scale_color_manual(
+        values = my_colors,
+        labels = c("domesticated" = "Domesticated", "wild" = "Wild")
+    ) +
+    theme(
+        legend.position = "bottom",
+        axis.text.y = element_text(face = "italic", size = 12.5, color = "gray15"),
+        axis.text.x = element_text(size = 12.0, color = "gray20"),
+        axis.title.x = element_text(size = 12.5, margin = margin(t = 6)),
+        axis.title.y = element_text(size = 13.0, margin = margin(r = 8)),
+        plot.title = element_text(hjust = 0.5, size = 14.5),
+        legend.title = element_text(size = 12.5),
+        legend.text = element_text(size = 12.0),
+        plot.margin = margin(5.5, 10, 5.5, 5.5)
+    )
+
+p_spp_diff <- spp_diff_loo |>
+    ggplot(aes(x = spp, y = diff_est, ymin = ci_lb, ymax = ci_ub)) +
+    geom_pointrange(color = "#332288") +
+    coord_flip() +
+    theme_classic(base_size = 13) +
+    labs(
+        x = NULL,
+        y = expression("Difference: Wild " - " Domesticated (" * Delta * "lnRR)"),
+        title = "Wild vs. Domesticated contrast"
+    ) +
+    geom_hline(yintercept = res_nested_diff$beta["kindwild", 1], linetype = "dashed", color = "gray50") +
+    geom_hline(yintercept = 0, linetype = "dotted") +
+    theme(
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.x = element_text(size = 12.0, color = "gray20"),
+        axis.title.x = element_text(size = 12.5, margin = margin(t = 6)),
+        plot.title = element_text(hjust = 0.5, size = 14.5),
+        plot.margin = margin(5.5, 5.5, 5.5, 10)
+    )
+
+p_spp_loo <- (p_spp_means | p_spp_diff) +
+    plot_layout(guides = "collect") +
+    plot_annotation(tag_levels = "a", tag_suffix = ")") &
+    theme(legend.position = "bottom", plot.tag = element_text(size = 15))
+
+p_spp_loo
+
+ggsave(
+    plot = p_spp_loo,
+    filename = "../figures/Figure_3_LOO_species.png",
+    units = "in", width = 10, height = 5, dpi = 600
+)
+ggsave(
+    plot = p_spp_loo,
+    filename = "../figures/Figure_3_LOO_species.pdf",
+    units = "in", width = 10, height = 5, dpi = 600, device = cairo_pdf
+)
+```
+
+---
+
+# Plots
+
+```{r, fig.height = 3}
+p2 <- orchard_plot(
+    res_nested_means,
+    mod = "kind",
+    group = "paper_id",
+    xlab = "Epichloë effect on AMF colonization (lnRR)",
+    angle = 0,
+    branch.size = 2.5,
+    trunk.size = 1.2
+)
+
+p2
+```
+
+---
+
+## Proportions-Only (`k = 54`) Sensitivity: Arcsine-Square-Root vs. Raw `lnRR`
+
+To verify that switching from the arcsine-square-root delta-method transformation (Macartney et al., 2022) to untransformed raw `lnRR`—and retaining the four non-proportion effect sizes (`units %in% c("count", "abs")`)—does not alter any conclusion, we restrict the dataset strictly to proportion/percentage observations (`units %in% c("perc", "prop")`, $k = 54$) and fit identical overall, group-means, and contrast models (`dfs = "contain"`) on both `asin(sqrt)`-transformed and raw `lnRR` scales.
+
+```{r}
+# Arcsine-square-root transformation helpers (Macartney, Lagisz, & Nakagawa, 2022:
+# https://doi.org/10.1016/j.neubiorev.2022.104554)
+mean_asin_transf <- function(x) {
+    if (any(x < 0 | x > 100)) stop("x must be a percentage between 0 and 100.")
+    asin(sqrt(x / 100))
+}
+
+sd_asin_transf <- function(x, sd) {
+    if (any(x < 0 | x > 100)) stop("x must be a percentage between 0 and 100.")
+    if (any(sd < 0)) stop("sd must be non-negative.")
+
+    m <- x / 100
+    s <- sd / 100
+
+    numerator <- (s^2)
+    denominator <- 4 * m * (1 - m)
+
+    t_var <- numerator / denominator
+    t_sd <- sqrt(t_var)
+    return(t_sd)
+}
+
+asin_perc <- function(df) {
     df[["t_endo_mean"]] <- df[["endo_mean"]]
     df[["t_endo_sd"]] <- df[["endo_sd"]]
     df[["t_control_mean"]] <- df[["control_mean"]]
     df[["t_control_sd"]] <- df[["control_sd"]]
 
     for (i in 1:nrow(df)) {
-        ## Transform both "perc" and "prop". Both are percentages now
         if (df[["units"]][i] %in% c("perc", "prop")) {
             df[["t_endo_mean"]][i] <- mean_asin_transf(x = df[["endo_mean"]][i])
             df[["t_endo_sd"]][i] <- sd_asin_transf(
@@ -113,16 +899,14 @@ asin_perc <- function(df) {
     return(df)
 }
 
-new_df <- asin_perc(df_colonization)
-```
+df_prop <- df_colonization[df_colonization[["units"]] %in% c("perc", "prop"), ]
+stopifnot(nrow(df_prop) == 54)
+stopifnot(setequal(unique(df_prop$host_sp), full_tree$tip.label))
 
-
-## Calculate Effect Sizes
-
-```{r}
-new_df <- lnRR_ind(
-    data = new_df,
-    col_names = c("lnRR", "lnRRv"),
+df_prop <- asin_perc(df_prop)
+df_prop <- lnRR_ind(
+    data = df_prop,
+    col_names = c("lnRR_asin", "lnRRv_asin"),
     Ctrl_mean = t_control_mean,
     Ctrl_sd = t_control_sd,
     Ctrl_n = control_n,
@@ -130,464 +914,99 @@ new_df <- lnRR_ind(
     A_sd = t_endo_sd,
     A_n = endo_n
 )
+df_prop <- lnRR_ind(
+    data = df_prop,
+    col_names = c("lnRR_raw", "lnRRv_raw"),
+    Ctrl_mean = control_mean,
+    Ctrl_sd = control_sd,
+    Ctrl_n = control_n,
+    A_mean = endo_mean,
+    A_sd = endo_sd,
+    A_n = endo_n
+)
+df_prop$es_id <- seq_len(nrow(df_prop))
+df_prop$phylo <- df_prop$host_sp
 
-new_df[["es_id"]] <- 1:nrow(new_df)
-```
-
-## Phylogenetic non-independence
-
-```{r}
-species <- as.character(unique(new_df$host_sp))
-
-taxa <- tnrs_match_names(species)
-
-tree <- rotl::tol_induced_subtree(taxa$ott_id)
-
-tree$tip.label <- strip_ott_ids(tree$tip.label, remove_underscores = TRUE) # change ids to the names from dataset
-
-tree2 <- compute.brlen(tree)
-
-plot(tree2)
-
-phylo_cor <- vcv(tree2, corr = TRUE)
-
-# Rename two species that have different name on the tree
-new_df$host_sp <- ifelse(
-    new_df$host_sp == "Bromus setifolius",
-    "Bromus pictus",
-    new_df$host_sp
+VCV_prop_asin <- vcalc(
+    vi = lnRRv_asin, cluster = paper_id, obs = es_id, data = df_prop, rho = 0.5
+)
+VCV_prop_raw <- vcalc(
+    vi = lnRRv_raw, cluster = paper_id, obs = es_id, data = df_prop, rho = 0.5
 )
 
-new_df$host_sp <- ifelse(
-    new_df$host_sp == "Schedonorus phoenix",
-    "Scolochloa festucacea",
-    new_df$host_sp
+m_prop_asin_overall <- rma.mv(
+    lnRR_asin, VCV_prop_asin, mods = ~ 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = df_prop
+)
+m_prop_asin_means <- rma.mv(
+    lnRR_asin, VCV_prop_asin, mods = ~ kind - 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = df_prop
+)
+m_prop_asin_diff <- rma.mv(
+    lnRR_asin, VCV_prop_asin, mods = ~ kind,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = df_prop
 )
 
-new_df$host_sp <- ifelse(
-    new_df$host_sp == "Achnatherum sibiricum",
-    "Stipa sibirica",
-    new_df$host_sp
+m_prop_raw_overall <- rma.mv(
+    lnRR_raw, VCV_prop_raw, mods = ~ 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = df_prop
+)
+m_prop_raw_means <- rma.mv(
+    lnRR_raw, VCV_prop_raw, mods = ~ kind - 1,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = df_prop
+)
+m_prop_raw_diff <- rma.mv(
+    lnRR_raw, VCV_prop_raw, mods = ~ kind,
+    random = list(~ 1 | paper_id, ~ 1 | es_id, ~ 1 | host_sp, ~ 1 | phylo),
+    R = list(phylo = phylo_cor),
+    method = "REML", test = "t", dfs = "contain", data = df_prop
 )
 
-
-new_df$phylo <- new_df$host_sp
-```
-
-
-```{r}
-## Variance covariance matrix to account for non-independence within study
-VCV <- vcalc(vi = lnRRv,
-             cluster = paper_id, 
-             obs = es_id,
-             data = new_df, 
-             rho = 0.5)
-```
-
-
-## Multilevel meta-analytic model
-
-```{r}
-res0 <- rma.mv(lnRR,
-               VCV,
-               mod = ~ kind - 1,
-               random = list(~ 1 | paper_id,
-                             ~ 1 | es_id,
-                             ~ 1 | host_sp,
-                             ~ 1 | phylo),
-               R = list(phylo = phylo_cor),
-               method = "ML",
-               test = "t",
-               data = new_df)
-
-res1 <- rma.mv(lnRR,
-               VCV,
-               mod = ~ kind - 1,
-               random = list(~ 1 | paper_id,
-                             ~ 1 | es_id,
-                             ~ 1 | phylo),
-               R = list(phylo = phylo_cor),
-               method = "ML",
-               test = "t",
-               data = new_df)
-
-AIC(res0, res1)
-```
-
-The second model is best. The first one fails to converge when usign REML
-
-
-```{r}
-res_origin <- rma.mv(lnRR,
-              VCV,
-              mod = ~ kind - 1,
-              random = list(~ 1 | paper_id,
-                            ~ 1 | es_id,
-                            ~ 1 | phylo),
-              R = list(phylo = phylo_cor),
-              method = "REML",
-              test = "t",
-              data = new_df)
-
-summary(res_origin)
-```
-
-Use cluster robust estimation
-
-```{r}
-res2 <- robust(res_origin, cluster = new_df$paper_id)
-res2
-```
-
-
-
-```{r}
-E <- residuals(res2, type = "pearson")
-
-par(mfrow = c(1, 2))
-hist(E)
-qqnorm(E)
-qqline(E)
-```
-
-
-### Heterogeneity 
-
-```{r}
-round(i2_ml(res_origin), 2)
-```
-
-
-### Explained heterogeneity:
-
-```{r}
-r2_ml(res2) 
-```
-
-45% of variability is explained by wild/domesticated.
-
-
-```{r}
-saveRDS(res2, file = "../RDS/res2.RDS")
-```
-
-
-## Test for Bias
-
-
-### Funnel plot
-
-```{r}
-funnel(
-    res_origin,
-    yaxis = 'seinv',
-    level = c(95),
-    shade = c('white'),
-    legend = FALSE,
-    pch = 21,
-    refline = 0,
-    xlab = "Mean ratio (lnRR)",
-    ylab = "Precision"
-) 
-```
-
-
-## Sensitivity Analysis
-
-
-### Use strong correlation between sampling variances
-
-```{r}
-## Variance covariance matrix to account for non-independence within study
-VCV_hard <- vcalc(vi = lnRRv,
-             cluster = paper_id, 
-             obs = es_id,
-             data = new_df, 
-             rho = 0.8)
-
-
-res_hard <- rma.mv(lnRR,
-               VCV_hard,
-               mod = ~ kind - 1,
-               random = list(~ 1 | paper_id,
-                             ~ 1 | es_id,
-                             ~ 1 | phylo),
-               R = list(phylo = phylo_cor),
-               method = "REML",
-               test = "t",
-               data = new_df)
-
-robust(res_hard, cluster = new_df$paper_id)
-```
-
-
-### Leave one out
-
-```{r}
-my_colors <- c("wild" = "#88CCEE", "domesticated" = "#CC6677")
-xlabel <- expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)")
-```
-
-
-#### Leave one study out
-
-
-```{r, warning=FALSE}
-study <- unique(new_df$authoryear)
-
-study_loo <- data.frame(
-    study = rep(study, each = 2),
-    kind = c("wild", "domesticated"),
-    estimate = numeric(length(study) * 2),
-    ci_lb = numeric(length(study) * 2),
-    ci_ub = numeric(length(study) * 2)
-)
-
-study_loo
-
-
-for (i in seq_along(study)) {
-    # Temporal data frame
-    tmp_df <- new_df[new_df[["authoryear"]] != study[i], ]
-
-
-    # Temporal phylo tree
-    species <- as.character(unique(tmp_df$host_sp))
-    taxa <- tnrs_match_names(species)
-    tree <- rotl::tol_induced_subtree(taxa$ott_id)
-    tree$tip.label <- strip_ott_ids(tree$tip.label, remove_underscores = TRUE) # change ids to the names from dataset
-    tree2 <- compute.brlen(tree)
-    phylo_cor <- vcv(tree2, corr = TRUE)
-    tmp_df$phylo <- tmp_df$host_sp
-
-
-    # Temporarl VCV 
-    tmp_VCV <- vcalc(vi = lnRRv,
-                     cluster = paper_id, 
-                     obs = es_id,
-                     data = tmp_df, 
-                     rho = 0.5)
-
-    
-    # Temporal model
-    tmp_res <- rma.mv(lnRR,
-                       tmp_VCV,
-                       mod = ~ kind - 1,
-                       random = list(~ 1 | paper_id,
-                                     ~ 1 | es_id,
-                                     ~ 1 | phylo),
-                       R = list(phylo = phylo_cor),
-                       method = "REML",
-                       test = "t",
-                       data = tmp_df)
-
-    tmp_rob <- robust(tmp_res, cluster = tmp_df$paper_id)    
-
-    ## Domestiacated
-    study_loo[
-        study_loo[["study"]] == study[i] & study_loo[["kind"]] == "domesticated"
-        ,
-    ][["estimate"]] <- tmp_rob$beta[1, ] 
-
-    study_loo[
-        study_loo[["study"]] == study[i] & study_loo[["kind"]] == "domesticated"
-        ,
-    ][["ci_lb"]] <- tmp_rob$ci.lb[1] 
-
-    study_loo[
-        study_loo[["study"]] == study[i] & study_loo[["kind"]] == "domesticated"
-        ,
-    ][["ci_ub"]] <- tmp_rob$ci.ub[1] 
-
-
-    ## Wild
-    study_loo[
-        study_loo[["study"]] == study[i] & study_loo[["kind"]] == "wild"
-        ,
-    ][["estimate"]] <- tmp_rob$beta[2, ]
-
-    study_loo[
-        study_loo[["study"]] == study[i] & study_loo[["kind"]] == "wild"
-        ,
-    ][["ci_lb"]] <- tmp_rob$ci.lb[2]
-
-    study_loo[
-        study_loo[["study"]] == study[i] & study_loo[["kind"]] == "wild"
-        ,
-    ][["ci_ub"]] <- tmp_rob$ci.ub[2]
-
-}
-```
-
-
-```{r}
-library(ggplot2)
-
-study_loo |>
-    ggplot(aes(x = study, y = estimate, ymin = ci_lb, ymax = ci_ub, color = kind)) +
-    geom_pointrange() +
-    coord_flip() +
-    theme_classic() +
-    labs(
-        x = "Studye leave out",
-        y = xlabel,
-        color = "Grass origin",
-        title = "Sensitivity analysis: leave one study out"
-    ) +
-    geom_hline(
-        yintercept = c(res2$ci.lb, res2$ci.ub),
-        linetype = "dashed",
-        color = "gray"
-    ) +
-    geom_hline(
-        yintercept = 0,
-        linetype = "dotted",
-    ) +
-    scale_color_manual(values = my_colors)
-```
-
-
-#### Leave one species out
-
-
-Re-run the model multiple times, in each run remove one of the studies.
-
-```{r, warning=FALSE}
-spp <- unique(new_df$host_sp)
-
-spp_loo <- data.frame(
-    spp = rep(spp, each = 2),
-    kind = c("wild", "domesticated"),
-    estimate = numeric(length(spp) * 2),
-    ci_lb = numeric(length(spp) * 2),
-    ci_ub = numeric(length(spp) * 2)
-)
-
-spp_loo
-
-
-for (i in seq_along(spp)) {
-    # Temporal data frame
-    tmp_df <- new_df[new_df[["host_sp"]] != spp[i], ]
-
-
-    # Temporal phylo tree
-    species <- as.character(unique(tmp_df$host_sp))
-    taxa <- tnrs_match_names(species)
-    tree <- rotl::tol_induced_subtree(taxa$ott_id)
-    tree$tip.label <- strip_ott_ids(tree$tip.label, remove_underscores = TRUE) # change ids to the names from dataset
-    tree2 <- compute.brlen(tree)
-    phylo_cor <- vcv(tree2, corr = TRUE)
-    tmp_df$phylo <- tmp_df$host_sp
-
-
-    # Temporarl VCV 
-    tmp_VCV <- vcalc(vi = lnRRv,
-                     cluster = paper_id, 
-                     obs = es_id,
-                     data = tmp_df, 
-                     rho = 0.5)
-
-    
-    # Temporal model
-    tmp_res <- rma.mv(lnRR,
-                       tmp_VCV,
-                       mod = ~ kind - 1,
-                       random = list(~ 1 | paper_id,
-                                     ~ 1 | es_id,
-                                     ~ 1 | phylo),
-                       R = list(phylo = phylo_cor),
-                       method = "REML",
-                       test = "t",
-                       data = tmp_df)
-
-    tmp_rob <- robust(tmp_res, cluster = tmp_df$paper_id)    
-
-    ## Domestiacated
-    spp_loo[
-        spp_loo[["spp"]] == spp[i] & spp_loo[["kind"]] == "domesticated"
-        ,
-    ][["estimate"]] <- tmp_rob$beta[1, ] 
-
-    spp_loo[
-        spp_loo[["spp"]] == spp[i] & spp_loo[["kind"]] == "domesticated"
-        ,
-    ][["ci_lb"]] <- tmp_rob$ci.lb[1] 
-
-    spp_loo[
-        spp_loo[["spp"]] == spp[i] & spp_loo[["kind"]] == "domesticated"
-        ,
-    ][["ci_ub"]] <- tmp_rob$ci.ub[1] 
-
-
-    ## Wild
-    spp_loo[
-        spp_loo[["spp"]] == spp[i] & spp_loo[["kind"]] == "wild"
-        ,
-    ][["estimate"]] <- tmp_rob$beta[2, ]
-
-    spp_loo[
-        spp_loo[["spp"]] == spp[i] & spp_loo[["kind"]] == "wild"
-        ,
-    ][["ci_lb"]] <- tmp_rob$ci.lb[2]
-
-    spp_loo[
-        spp_loo[["spp"]] == spp[i] & spp_loo[["kind"]] == "wild"
-        ,
-    ][["ci_ub"]] <- tmp_rob$ci.ub[2]
-
-}
-```
-
-
-```{r}
-spp_loo |>
-    ggplot(aes(x = spp, y = estimate, ymin = ci_lb, ymax = ci_ub, color = kind)) +
-    geom_pointrange() +
-    coord_flip() +
-    theme_classic() +
-    labs(
-        x = "Species leave out",
-        y = xlabel,
-        color = "Grass origin",
-        title = "Sensitivity analysis: leave one species out"
-    ) +
-    geom_hline(
-        yintercept = c(res2$ci.lb, res2$ci.ub),
-        linetype = "dashed",
-        color = "gray"
-    ) +
-    geom_hline(
-        yintercept = 0,
-        linetype = "dotted",
-    ) +
-    scale_color_manual(values = my_colors)
-```
-
----
-
-
-# Plots
-
-```{r, fig.height = 3}
-p2 <- orchard_plot(
-    res2,
-    mod = "kind",
-    group = "paper_id",
-    xlab = "Epichloë effect on AMF colonization (lnRR)",
-    angle = 0,
-    branch.size = 2.5,
-    trunk.size = 1.2
-)
-
-p2
-```
-
-```{r}
-# Transform lnRR to relative percentage
-rel_perc <- function(x) {
-  (exp(x) - 1) * 100
+summarize_triplet <- function(m_ov, m_mn, m_df, scale_label) {
+    dom_i  <- which(rownames(m_mn$b) == "kinddomesticated")
+    wild_i <- which(rownames(m_mn$b) == "kindwild")
+    diff_i <- which(rownames(m_df$b) == "kindwild")
+
+    data.frame(
+        scale = scale_label,
+        term  = c("Overall (intercept)", "Domesticated", "Wild", "Wild - Domesticated"),
+        est   = c(m_ov$b[1, 1], m_mn$b[dom_i, 1], m_mn$b[wild_i, 1], m_df$b[diff_i, 1]),
+        se    = c(m_ov$se[1], m_mn$se[dom_i], m_mn$se[wild_i], m_df$se[diff_i]),
+        ci_lb = c(m_ov$ci.lb[1], m_mn$ci.lb[dom_i], m_mn$ci.lb[wild_i], m_df$ci.lb[diff_i]),
+        ci_ub     = c(m_ov$ci.ub[1], m_mn$ci.ub[dom_i], m_mn$ci.ub[wild_i], m_df$ci.ub[diff_i]),
+        stat_type = c("t", "t", "t", "F"),
+        stat      = c(m_ov$zval[1], m_mn$zval[dom_i], m_mn$zval[wild_i], m_df$QM),
+        df        = c(m_ov$ddf[1], m_mn$ddf[dom_i], m_mn$ddf[wild_i], m_df$QMdf[2]),
+        pval      = c(m_ov$pval[1], m_mn$pval[dom_i], m_mn$pval[wild_i], m_df$QMp)
+    )
 }
 
-orchaRd:::transform_mod_results(mod_results(res2, group = "paper_id", mod = "kind", transf = ), "percentr")
+prop_sens_summary <- rbind(
+    summarize_triplet(m_prop_asin_overall, m_prop_asin_means, m_prop_asin_diff, "asin(sqrt) (k = 54)"),
+    summarize_triplet(m_prop_raw_overall,  m_prop_raw_means,  m_prop_raw_diff,  "raw lnRR (k = 54)")
+)
+print(prop_sens_summary, row.names = FALSE, digits = 4)
+
+cat("\nProportions-only asin(sqrt) (k = 54) R2_ml:\n")
+print(round(r2_ml(m_prop_asin_diff), 4))
+cat("Proportions-only raw lnRR (k = 54) R2_ml:\n")
+print(round(r2_ml(m_prop_raw_diff), 4))
+cat("Primary full-dataset raw lnRR (k = 58) R2_ml:\n")
+print(round(r2_ml(res_nested_diff), 4))
+```
+
+## Session Info
+
+```{r}
+sessionInfo()
 ```

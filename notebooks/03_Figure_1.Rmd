@@ -1,191 +1,165 @@
 ---
-title: Figure 1
+title: Figure 1 (Orchard Plot) & Figure S2 (Global Map)
 author: fd
 ---
 
-
 ```{r}
+library(metafor)
+library(orchaRd)
 library(ggplot2)
-my_colors <- c("wild" = "#88CCEE", "domesticated" = "#CC6677")
-```
-
-```{r}
-df <- read.csv("../data/data_Decunta2026.csv")
-
-df <- df[df[["variable"]] == "total", ]
-
-df$host_sp <- ifelse(
-    df$host_sp == "Bromus setifolius",
-    "Bromus pictus",
-    df$host_sp
-)
-
-df$host_sp <- ifelse(
-    df$host_sp == "Schedonorus phoenix",
-    "Scolochloa festucacea",
-    df$host_sp
-)
-
-df$host_sp <- ifelse(
-    df$host_sp == "Achnatherum sibiricum",
-    "Stipa sibirica",
-    df$host_sp
-)
-```
-
-```{r}
-world <- map_data("world")
-df_map <- unique(df[!is.na(df$long), c("paper_id", "kind", "long", "lat")])
-
-map <- ggplot() +
-  geom_polygon(
-      data = world, 
-      aes(x = long, y = lat, group = group),
-      fill = "#f0f0f0", 
-      color = "darkgray", 
-      linewidth = 0.1
-  ) +
-  geom_point(
-      data = df_map,
-      aes(x = long, y = lat, fill = kind),
-      position = position_jitter(width = 2.5, height = 2.5), # Replaces st_jitter
-      alpha = 0.9,
-      shape = 21,
-      size = 2.5,
-      stroke = 0.3
-  ) +
-  coord_quickmap() + # Keeps the map aspect ratio from distorting
-  theme_minimal() +
-  theme(
-    legend.position = "bottom",
-    panel.grid.major = element_line(color = "white"),
-    plot.title = element_text(face = "bold", hjust = 0.5),
-    axis.text = element_blank(), 
-    axis.title = element_blank(),
-    axis.ticks = element_blank(),
-    panel.grid.minor = element_blank() 
-  ) +
-  scale_fill_manual(
-      name = "Domestication status",
-      labels = c("domesticated" = "Domesticated", "wild" = "Wild"),
-      values = c("#CC6677", "#88CCEE")
-  ) 
-
-map    
-```
-
-
-
-```{r}
-library(ape)
-library(rotl)
-
-df_spp <- unique(df[ , c("host_sp", "kind")])
-n_spp <- nrow(df_spp)
-
-species <- as.character(df_spp$host_sp)
-taxa <- tnrs_match_names(species)
-tree <- rotl::tol_induced_subtree(taxa$ott_id)
-tree$tip.label <- strip_ott_ids(tree$tip.label, remove_underscores = TRUE) # change ids to the names from dataset
-tree2 <- compute.brlen(tree)
-
-# Rename two species that have different name on the tree
-df_spp$host_sp <- ifelse(
-    df_spp$host_sp == "Bromus setifolius",
-    "Bromus pictus",
-    df_spp$host_sp
-)
-
-df_spp$host_sp <- ifelse(
-    df_spp$host_sp == "Schedonorus phoenix",
-    "Scolochloa festucacea",
-    df_spp$host_sp
-)
-
-df_spp$host_sp <- ifelse(
-    df_spp$host_sp == "Achnatherum sibiricum",
-    "Stipa sibirica",
-    df_spp$host_sp
-)
-```
-
-
-```{r}
-my_colors <- c("wild" = "#88CCEE", "domesticated" = "#CC6677")
-ordered_df <- df_spp[match(tree2$tip.label, df_spp$host_sp), ]
-cols <- my_colors[as.character(ordered_df$kind)]
-
-plot(tree2, label.offset = 0.1, tip.color = cols)
-```
-
-
-```{r}
 library(patchwork)
-
-
-num_obs <- tapply(df$paper_id, df$host_sp, length)
-
-num_papers <- tapply(df$paper_id, df$host_sp, function(x) length(unique(x)))
-
-# Combine the results into a single data frame
-summary_table <- data.frame(
-  host_sp = names(num_obs),
-  num_observations = as.integer(num_obs),
-  num_papers = as.integer(num_papers),
-  row.names = NULL # This removes the row names for a cleaner look
-)
-
-df_k <- summary_table
-
-df_k[["label"]] <- sprintf("%2d(%1d)", df_k$num_observations, df_k$num_papers)
-
-
-df_k <- df_k[match(tree2$tip.label, df_k$host_sp), ]
 ```
 
 ```{r}
-fig1 <- (map + 
-         wrap_elements(full = ~{
-             par(mar = c(1, 1, 1, 1)) 
-             plot(tree2, label.offset = 0.1, tip.color = cols, cex = 0.9)
-             tiplabels(
-                 text = df_k$label, 
-                 frame = "none", 
-                 adj = c(-4.5, 0.5), 
-                 cex = 0.8, 
-                 family = "mono",
-                 col = "gray50"
-             )
-         })
-) + plot_annotation(tag_levels = 'a', tag_suffix = ')')
+res_overall <- readRDS("../RDS/res_overall.RDS")
+res_mod <- readRDS("../RDS/res2.RDS")
+
+my_colors <- c("Wild" = "#88CCEE", "Domesticated" = "#CC6677")
+xlabel <- expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)")
+```
+
+## Main-Text Figure 1: Overall and Host-Domestication Orchard Plot
+
+```{r}
+p1 <- orchard_plot(
+    res_overall,
+    group = "paper_id",
+    xlab = xlabel,
+    branch.size = 2.5,
+    trunk.size = 1.2,
+    angle = 0,
+    legend.pos = "none"
+) +
+    ggplot2::ylim(-1.6, 1.4) +
+    ggplot2::scale_fill_manual(values = "gray") +
+    ggplot2::scale_color_manual(values = "gray20") +
+    scale_x_discrete(labels = c("Intrcpt" = "Overall")) +
+    theme(
+        legend.text = element_text(size = 8),
+        legend.title = element_text(size = 9),
+        axis.title.y = element_text(margin = margin(r = 20))
+    )
+
+p2 <- orchard_plot(
+    res_mod,
+    mod = "kind",
+    group = "paper_id",
+    xlab = xlabel,
+    angle = 0,
+    branch.size = 2.5,
+    trunk.size = 1.2,
+    legend.pos = "bottom.out"
+) +
+    ggplot2::ylim(-1.6, 1.4) +
+    theme(
+        legend.text = element_text(size = 8),
+        legend.title = element_text(size = 9),
+        axis.title.y = element_text(margin = margin(r = 20))
+    ) +
+    scale_fill_manual(values = my_colors) +
+    scale_color_manual(values = my_colors)
+
+fig1 <- (p1 / p2) +
+    plot_annotation(tag_levels = "a", tag_suffix = ")")
 
 fig1
 ```
 
-
 ```{r}
-w <- 9
-h <- 4
-
+w <- 6
+h <- 5
 
 ggsave(
-    plot = fig1,
     filename = "../figures/Figure_1.png",
+    plot = fig1,
     units = "in",
     width = w,
     height = h,
-    dpi = 600,
-
+    dpi = 600
 )
 
 ggsave(
-    plot = fig1,
     filename = "../figures/Figure_1.pdf",
+    plot = fig1,
     units = "in",
     width = w,
     height = h,
     dpi = 600,
     device = cairo_pdf
 )
+```
 
+## Supporting Information Figure S2: Global Distribution of Included Studies
+
+```{r}
+raw_df <- read.csv("../data/data_Decunta2026.csv")
+raw_df <- raw_df[raw_df[["variable"]] == "total", ]
+
+world <- map_data("world")
+df_map <- unique(raw_df[!is.na(raw_df$long), c("paper_id", "kind", "long", "lat")])
+
+set.seed(123)
+fig_s2_map <- ggplot() +
+    geom_polygon(
+        data = world,
+        aes(x = long, y = lat, group = group),
+        fill = "#efefef",
+        color = "gray70",
+        linewidth = 0.12
+    ) +
+    geom_point(
+        data = df_map,
+        aes(x = long, y = lat, fill = kind),
+        position = position_jitter(width = 2.2, height = 2.2),
+        alpha = 0.9,
+        shape = 21,
+        size = 2.8,
+        stroke = 0.4,
+        color = "gray15"
+    ) +
+    coord_quickmap(ylim = c(-56, 75)) +
+    scale_fill_manual(
+        name = "Domestication status",
+        labels = c("domesticated" = "Domesticated", "wild" = "Wild"),
+        values = c("domesticated" = "#CC6677", "wild" = "#88CCEE")
+    ) +
+    theme_minimal(base_size = 10) +
+    theme(
+        legend.position = "bottom",
+        legend.title = element_text(size = 9, face = "bold"),
+        legend.text = element_text(size = 9),
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.text = element_blank(),
+        axis.title = element_blank(),
+        axis.ticks = element_blank(),
+        plot.margin = margin(4, 4, 4, 4)
+    )
+
+fig_s2_map
+
+ggsave(
+    filename = "../figures/Figure_S2_map.png",
+    plot = fig_s2_map,
+    units = "in",
+    width = 7.2,
+    height = 4.0,
+    dpi = 600
+)
+
+ggsave(
+    filename = "../figures/Figure_S2_map.pdf",
+    plot = fig_s2_map,
+    units = "in",
+    width = 7.2,
+    height = 4.0,
+    dpi = 600,
+    device = cairo_pdf
+)
+```
+
+## Session Info
+
+```{r}
+sessionInfo()
 ```

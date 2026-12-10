@@ -1,95 +1,343 @@
 ---
-title: Figures
+title: Figure 2 (Phylogeny + Species Forest Plot) & Figure S3 (Study Clustering)
 author: fd
 ---
 
 ```{r}
 library(ape)
 library(metafor)
-library(orchaRd)
-library(rotl)
 library(ggplot2)
 library(patchwork)
 ```
 
 ```{r}
-res_overall <- readRDS("../RDS/res_overall.RDS")
 res_mod <- readRDS("../RDS/res2.RDS")
+df <- res_mod$data
+df$precision <- 1 / sqrt(df$lnRRv)
 
-my_colors <- c("wild" = "#88CCEE", "domesticated" = "#CC6677")
-xlabel <- expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)")
+fill_cols <- c("domesticated" = "#CC6677", "wild" = "#88CCEE")
+dark_cols <- c("domesticated" = "#A63A4B", "wild" = "#2B83BA")
+
+dom_mean  <- as.numeric(res_mod$beta["kinddomesticated", 1])
+wild_mean <- as.numeric(res_mod$beta["kindwild", 1])
 ```
 
+## Main-Text Figure 2: Time-Calibrated Poaceae Phylogeny & Species-Level Effects
+
 ```{r}
-p1 <- orchard_plot(
-    res_overall,
-    group = "paper_id",
-    xlab = xlabel,
-    branch.size = 2.5,
-    trunk.size = 1.2,
-    angle = 0,
-    legend.pos = "none"
-) +
-    ggplot2::ylim(-1, 1) + 
-    ggplot2::scale_fill_manual(values = "gray") +
-    ggplot2::scale_color_manual(values = "gray20") +
-    scale_x_discrete(labels = c("Intrcpt" = "Overall")) +
+tree2 <- ape::read.tree("../data/phylo_VPhyloMaker2.tre")
+tree2$tip.label <- gsub("_", " ", tree2$tip.label)
+tree2 <- ape::ladderize(tree2, right = FALSE)
+
+n_tip <- length(tree2$tip.label)
+n_node <- tree2$Nnode
+total_nodes <- n_tip + n_node
+
+x_coord <- ape::node.depth.edgelength(tree2)
+tree_height <- max(x_coord)
+
+tip_order <- tree2$edge[tree2$edge[, 2] <= n_tip, 2]
+y_coord <- numeric(total_nodes)
+y_coord[tip_order] <- seq_len(n_tip)
+for (node in rev(seq(n_tip + 1, total_nodes))) {
+    children <- tree2$edge[tree2$edge[, 1] == node, 2]
+    y_coord[node] <- mean(y_coord[children])
+}
+
+edges <- tree2$edge
+h_segs <- data.frame(
+    x    = x_coord[edges[, 1]],
+    xend = x_coord[edges[, 2]],
+    y    = y_coord[edges[, 2]],
+    yend = y_coord[edges[, 2]]
+)
+v_segs <- do.call(rbind, lapply(unique(edges[, 1]), function(nd) {
+    ch <- edges[edges[, 1] == nd, 2]
+    data.frame(
+        x    = x_coord[nd],
+        xend = x_coord[nd],
+        y    = min(y_coord[ch]),
+        yend = max(y_coord[ch])
+    )
+}))
+
+# Joint multilevel Stage-1 species-level meta-analytic means & 95% CIs (same as two-stage PGLS)
+stage1 <- readRDS("../RDS/sp_stage1.RDS")
+sp_stats <- stage1$sp_df
+stopifnot(all(c("host_sp", "kind", "k", "n_papers", "yi", "se", "ci.lb", "ci.ub") %in% names(sp_stats)))
+sp_stats$est <- sp_stats$yi
+sp_stats$k_label <- sprintf("%2d (%d)", sp_stats$k, sp_stats$n_papers)
+
+# Formatted Stage-1 species summary table (Table S1)
+sp_table_s1 <- sp_stats[
+    order(sp_stats$kind, sp_stats$host_sp),
+    c("host_sp", "kind", "k", "n_papers", "yi", "se", "ci.lb", "ci.ub")
+]
+sp_table_s1$yi    <- round(sp_table_s1$yi, 4)
+sp_table_s1$se    <- round(sp_table_s1$se, 4)
+sp_table_s1$ci.lb <- round(sp_table_s1$ci.lb, 4)
+sp_table_s1$ci.ub <- round(sp_table_s1$ci.ub, 4)
+print(sp_table_s1, row.names = FALSE)
+
+tip_df <- data.frame(
+    host_sp = tree2$tip.label,
+    x       = x_coord[seq_len(n_tip)],
+    y       = y_coord[seq_len(n_tip)]
+)
+tip_df <- merge(tip_df, sp_stats, by = "host_sp")
+
+obs_df <- merge(df, tip_df[, c("host_sp", "y")], by = "host_sp")
+set.seed(42)
+obs_df$y_jit <- obs_df$y + ifelse(
+    ave(obs_df$lnRR, obs_df$host_sp, FUN = length) == 1,
+    0,
+    runif(nrow(obs_df), -0.22, 0.22)
+)
+
+y_lims <- c(0.45, n_tip + 0.95)
+age_breaks <- c(0, 5, 10, 15, 20)
+x_breaks   <- tree_height - age_breaks
+
+p_tree <- ggplot() +
+    geom_segment(data = h_segs, aes(x = x, xend = xend, y = y, yend = yend),
+                 linewidth = 0.48, color = "gray20") +
+    geom_segment(data = v_segs, aes(x = x, xend = xend, y = y, yend = yend),
+                 linewidth = 0.48, color = "gray20") +
+    annotate("segment", x = 0, xend = tree_height, y = y_lims[1], yend = y_lims[1],
+             linewidth = 0.45, color = "gray35") +
+    geom_text(
+        data = tip_df,
+        aes(x = x + 1.0, y = y, label = host_sp, color = kind),
+        hjust = 0, fontface = "italic", size = 4.1, show.legend = FALSE
+    ) +
+    scale_color_manual(values = dark_cols) +
+    scale_x_continuous(
+        breaks = x_breaks,
+        labels = age_breaks,
+        limits = c(0, tree_height + 27.5),
+        expand = c(0.01, 0)
+    ) +
+    scale_y_continuous(limits = y_lims, expand = c(0, 0)) +
+    coord_cartesian(clip = "off") +
+    labs(x = "Divergence time (Myr)", y = NULL) +
+    theme_classic(base_size = 12) +
     theme(
-        legend.text = element_text(size = 8),
-        legend.title = element_text(size = 9),
-        axis.title.y = element_text(margin = margin(r = 20))
+        axis.line.y  = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.y  = element_blank(),
+        axis.line.x  = element_blank(),
+        axis.title.x = element_text(size = 12.0, color = "gray20", hjust = 0.14, margin = margin(t = 7)),
+        axis.text.x  = element_text(size = 11.0, color = "gray20"),
+        axis.ticks.x = element_line(color = "gray35", linewidth = 0.4),
+        plot.margin  = margin(6, 2, 6, 6)
     )
 
-
-p2 <- orchard_plot(
-    res_mod,
-    mod = "kind",
-    group = "paper_id",
-    xlab = xlabel,
-    angle = 0,
-    branch.size = 2.5,
-    trunk.size = 1.2,
-    legend.pos = "bottom.out"
-) +
-    ggplot2::ylim(-1, 1) +
-    theme(
-        legend.text = element_text(size = 8),
-        legend.title = element_text(size = 9),
-        theme(legend.position = "right"),
-        axis.title.y = element_text(margin = margin(t = 20))
+k_col_x <- 2.60
+p_forest <- ggplot() +
+    geom_segment(
+        data = data.frame(y = seq_len(n_tip)),
+        aes(x = -1.55, xend = 2.50, y = y, yend = y),
+        color = "gray92", linewidth = 0.35
     ) +
-    scale_fill_manual(values = c("#CC6677", "#88CCEE")) +
-    scale_color_manual(values = c("#CC6677", "#88CCEE"))
+    annotate("segment", x = -1.55, xend = 2.50, y = y_lims[1], yend = y_lims[1],
+             linewidth = 0.45, color = "gray35") +
+    geom_vline(xintercept = dom_mean,  color = dark_cols["domesticated"], linetype = "dotted", linewidth = 0.58, alpha = 0.75) +
+    geom_vline(xintercept = wild_mean, color = dark_cols["wild"],         linetype = "dotted", linewidth = 0.58, alpha = 0.75) +
+    geom_vline(xintercept = 0, color = "gray30", linetype = "dashed", linewidth = 0.5) +
+    geom_point(
+        data = obs_df,
+        aes(x = lnRR, y = y_jit, fill = kind, color = kind, size = precision),
+        shape = 21, alpha = 0.42, stroke = 0.35
+    ) +
+    geom_segment(
+        data = tip_df,
+        aes(x = ci.lb, xend = ci.ub, y = y, yend = y, color = kind),
+        linewidth = 0.95, show.legend = FALSE
+    ) +
+    geom_point(
+        data = tip_df,
+        aes(x = est, y = y, fill = kind),
+        shape = 21, size = 3.2, color = "gray15", stroke = 0.75, show.legend = FALSE
+    ) +
+    annotate("text", x = k_col_x + 0.01, y = n_tip + 0.65, label = "k (studies)",
+             hjust = 0, fontface = "italic", size = 3.65, color = "gray20") +
+    geom_text(
+        data = tip_df,
+        aes(x = k_col_x, y = y, label = k_label),
+        hjust = 0, family = "mono", size = 3.75, color = "gray20"
+    ) +
+    scale_fill_manual(
+        name   = "Domestication status",
+        values = fill_cols,
+        labels = c("domesticated" = "Domesticated", "wild" = "Wild")
+    ) +
+    scale_color_manual(values = dark_cols, guide = "none") +
+    scale_size_continuous(
+        name   = "Precision (1/SE)",
+        range  = c(1.4, 5.2),
+        breaks = c(10, 20, 30, 40, 50)
+    ) +
+    scale_x_continuous(
+        breaks = c(-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5),
+        limits = c(-1.58, 3.60),
+        expand = c(0.01, 0)
+    ) +
+    scale_y_continuous(limits = y_lims, expand = c(0, 0)) +
+    coord_cartesian(clip = "off") +
+    labs(x = expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)"), y = NULL) +
+    guides(
+        fill = guide_legend(order = 1, override.aes = list(size = 4.0, alpha = 0.9, color = "gray20")),
+        size = guide_legend(order = 2, override.aes = list(fill = "gray75", color = "gray35", alpha = 0.7))
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+        axis.line.y      = element_blank(),
+        axis.ticks.y     = element_blank(),
+        axis.text.y      = element_blank(),
+        axis.line.x      = element_blank(),
+        axis.title.x     = element_text(size = 12.0, color = "gray20", hjust = 0.28, margin = margin(t = 7)),
+        axis.text.x      = element_text(size = 11.0, color = "gray20"),
+        axis.ticks.x     = element_line(color = "gray35", linewidth = 0.4),
+        legend.position  = "bottom",
+        legend.box       = "horizontal",
+        legend.spacing.x = unit(0.35, "cm"),
+        legend.title     = element_text(size = 10.5, face = "bold"),
+        legend.text      = element_text(size = 10.5),
+        plot.margin      = margin(6, 8, 6, 4)
+    )
 
-fig2 <- (p1 / p2) +
-    plot_annotation(tag_levels = 'a', tag_suffix = ')')
-
+fig2 <- (p_tree + p_forest + plot_layout(widths = c(1.06, 1.32), guides = "collect")) &
+    theme(legend.position = "bottom")
 
 fig2
 ```
 
-
 ```{r}
-w <- 6
-h <- 5
-
 ggsave(
     filename = "../figures/Figure_2.png",
     plot = fig2,
     units = "in",
-    width = w,
-    height = h,
-    dpi = 600,
+    width = 9.2,
+    height = 5.0,
+    dpi = 600
 )
-
 
 ggsave(
     filename = "../figures/Figure_2.pdf",
     plot = fig2,
     units = "in",
-    width = w,
-    height = h,
+    width = 9.2,
+    height = 5.0,
     dpi = 600,
     device = cairo_pdf
 )
+```
+
+## Supporting Information Figure S3: Study-Level Effect-Size Distribution
+
+```{r}
+clean_ay <- function(x) {
+    x <- gsub("et al ", "et al. ", x, fixed = TRUE)
+    x <- gsub("Muller ", "Müller ", x, fixed = TRUE)
+    x
+}
+
+study_meta <- do.call(rbind, lapply(split(df, df$paper_id), function(s) {
+    sp_short <- paste(sapply(sort(unique(s$host_sp)), function(nm) {
+        parts <- strsplit(nm, " ")[[1]]
+        paste0(substr(parts[1], 1, 1), ". ", parts[2])
+    }), collapse = ", ")
+    data.frame(
+        paper_id   = s$paper_id[1],
+        authoryear = clean_ay(s$authoryear[1]),
+        kind       = s$kind[1],
+        sp_short   = sp_short,
+        k          = nrow(s),
+        mean_lnRR  = mean(s$lnRR)
+    )
+}))
+
+dup_ay <- duplicated(study_meta$authoryear) | duplicated(study_meta$authoryear, fromLast = TRUE)
+study_meta$base_label <- ifelse(
+    dup_ay,
+    paste0(study_meta$authoryear, " [ID ", study_meta$paper_id, "]"),
+    study_meta$authoryear
+)
+study_meta$study_label <- sprintf("%s (%s; k = %d)", study_meta$base_label, study_meta$sp_short, study_meta$k)
+
+# Order cleanly within each host status: multi-ES studies (k >= 2) grouped below single-ES studies, sorted by mean_lnRR
+study_meta <- study_meta[order(study_meta$kind, study_meta$k == 1, study_meta$mean_lnRR), ]
+study_meta$study_label <- factor(study_meta$study_label, levels = study_meta$study_label)
+study_meta$kind_lab <- factor(
+    ifelse(study_meta$kind == "wild", "Wild grasses (13 studies, k = 25)", "Domesticated grasses (17 studies, k = 33)"),
+    levels = c("Wild grasses (13 studies, k = 25)", "Domesticated grasses (17 studies, k = 33)")
+)
+
+obs_study <- merge(df, study_meta[, c("paper_id", "study_label", "kind_lab")], by = "paper_id")
+mean_lines <- data.frame(
+    kind_lab = factor(
+        c("Wild grasses (13 studies, k = 25)", "Domesticated grasses (17 studies, k = 33)"),
+        levels = c("Wild grasses (13 studies, k = 25)", "Domesticated grasses (17 studies, k = 33)")
+    ),
+    xint = c(wild_mean, dom_mean),
+    kind = c("wild", "domesticated")
+)
+
+fig_s3_study <- ggplot() +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray35", linewidth = 0.45) +
+    geom_vline(data = mean_lines, aes(xintercept = xint, color = kind),
+               linetype = "dotted", linewidth = 0.65, show.legend = FALSE) +
+    geom_point(
+        data = obs_study,
+        aes(x = lnRR, y = study_label, fill = kind, size = precision),
+        shape = 21, color = "gray20", alpha = 0.85, stroke = 0.45
+    ) +
+    facet_grid(kind_lab ~ ., scales = "free_y", space = "free_y") +
+    scale_fill_manual(values = fill_cols, guide = "none") +
+    scale_color_manual(values = dark_cols, guide = "none") +
+    scale_size_continuous(
+        name   = "Precision (1/SE)",
+        range  = c(1.6, 4.8),
+        breaks = c(10, 20, 30, 40, 50)
+    ) +
+    scale_x_continuous(breaks = c(-1.5, -1.0, -0.5, 0.0, 0.5, 1.0), limits = c(-1.55, 1.25)) +
+    labs(x = expression(italic("Epichloë") ~ "effect on AMF colonization (lnRR)"), y = NULL) +
+    theme_bw(base_size = 9.5) +
+    theme(
+        panel.grid.major.y = element_line(color = "gray92", linewidth = 0.35),
+        panel.grid.minor   = element_blank(),
+        strip.background   = element_rect(fill = "gray94", color = "gray70"),
+        strip.text         = element_text(face = "bold", size = 9),
+        axis.text.y        = element_text(size = 7.9, color = "gray20"),
+        legend.position    = "bottom",
+        legend.title       = element_text(size = 8.5, face = "bold"),
+        legend.text        = element_text(size = 8.5)
+    )
+
+fig_s3_study
+
+ggsave(
+    filename = "../figures/Figure_S3_study_clustering.png",
+    plot = fig_s3_study,
+    units = "in",
+    width = 7.6,
+    height = 8.2,
+    dpi = 600
+)
+
+ggsave(
+    filename = "../figures/Figure_S3_study_clustering.pdf",
+    plot = fig_s3_study,
+    units = "in",
+    width = 7.6,
+    height = 8.2,
+    dpi = 600,
+    device = cairo_pdf
+)
+```
+
+## Session Info
+
+```{r}
+sessionInfo()
 ```
