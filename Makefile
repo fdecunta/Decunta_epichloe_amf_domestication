@@ -1,5 +1,6 @@
 RSCRIPT = Rscript --vanilla -e
 
+SCRIPTS_DIR = scripts
 NOTEBOOKS_DIR = notebooks
 HTML_DIR = html
 FIGURES_DIR = figures
@@ -13,11 +14,16 @@ SOURCES = $(NOTEBOOKS_DIR)/00_data_overview.Rmd \
 
 OUTPUTS = $(SOURCES:.Rmd=.html)
 
+.PHONY: all clean phylo
+
 all: $(OUTPUTS)
 
 .SUFFIXES: .Rmd .html
 .Rmd.html:
 	$(RSCRIPT) "rmarkdown::render('$<', output_dir='$(HTML_DIR)', quiet=TRUE)"
+
+phylo:
+	Rscript --vanilla $(SCRIPTS_DIR)/build_phylo.R
 
 clean:
 	rm -rf $(HTML_DIR)/*
