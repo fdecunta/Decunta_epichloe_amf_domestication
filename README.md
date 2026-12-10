@@ -1,4 +1,4 @@
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19856694.svg)](https://doi.org/10.5281/zenodo.19856694)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25065623.svg)](https://doi.org/10.5281/zenodo.25065623)
 
 # *Epichloë*–AMF interactions in wild vs. domesticated grasses
 
